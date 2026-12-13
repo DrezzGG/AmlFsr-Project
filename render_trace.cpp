@@ -207,6 +207,7 @@ struct SceneRedirectFrame {
     GLint drawFbo, readFbo;
     GLint capturedDrawFbo;
     bool destinationRetargeted;
+    char destinationResolveReason[96];
     GLint viewport[4], scissor[4];
     GLboolean scissorEnabled;
 };
@@ -281,6 +282,9 @@ static EGLContext g_sceneTargetContext = EGL_NO_CONTEXT;
 static uintptr_t g_sceneCandidateRwTarget = 0;
 static GLuint g_sceneCandidateFbo = 0;
 static EGLContext g_sceneCandidateContext = EGL_NO_CONTEXT;
+// Bind-time dimensions travel with the verified candidate snapshot. The
+// resolver runs at a present boundary and must not depend on RenderQueue TLS.
+static int g_sceneCandidateWidth = 0, g_sceneCandidateHeight = 0;
 static int g_sceneTargetWidth = 0, g_sceneTargetHeight = 0;
 static int g_sceneTargetLowWidth = 0, g_sceneTargetLowHeight = 0;
 static bool g_sceneRedirectLogged = false;
@@ -666,6 +670,11 @@ static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame,
         frame.drawFbo, frame.capturedDrawFbo,
         frame.destinationRetargeted ? "YES" : "NO",
         g_sceneTargetFbo, g_sceneTargetTexture);
+    fprintf(file, "Destination resolution: %s\n",
+        frame.destinationResolveReason[0] ? frame.destinationResolveReason : "not recorded");
+    fprintf(file, "Candidate snapshot: target=%p FBO=%u context=%p size=%dx%d\n",
+        (void*)g_sceneCandidateRwTarget, g_sceneCandidateFbo,
+        (void*)g_sceneCandidateContext, g_sceneCandidateWidth, g_sceneCandidateHeight);
     fprintf(file, "Input=%dx%d output=%dx%d\n",
         frame.lowWidth, frame.lowHeight, frame.width, frame.height);
     fprintf(file, "Private-target draws=%u vertices=%llu clears=%u\n",
@@ -840,6 +849,7 @@ void AbandonRenderTraceContext(EGLContext context)
         g_sceneCandidateContext = EGL_NO_CONTEXT;
         g_sceneCandidateRwTarget = 0;
         g_sceneCandidateFbo = 0;
+        g_sceneCandidateWidth = g_sceneCandidateHeight = 0;
     }
     if (g_sceneFrame.context == context) {
         g_sceneFrame.active = false;
@@ -1864,6 +1874,8 @@ SDECL_HOOK(void, GlBindFramebuffer, GLenum target, GLuint framebuffer)
                 g_sceneCandidateRwTarget = selectingTarget;
                 g_sceneCandidateFbo = framebuffer;
                 g_sceneCandidateContext = currentContext;
+                g_sceneCandidateWidth = (int)selectingInfo->width;
+                g_sceneCandidateHeight = (int)selectingInfo->height;
                 BeginSceneResolutionRedirectForRenderTarget(target, framebuffer,
                     (int)selectingInfo->width, (int)selectingInfo->height);
             } else {
@@ -1971,6 +1983,8 @@ static bool TryBeginSceneResolutionRedirectFromViewport(
     g_sceneCandidateRwTarget = selectedTarget;
     g_sceneCandidateFbo = (GLuint)drawFbo;
     g_sceneCandidateContext = context;
+    g_sceneCandidateWidth = (int)targetInfo->width;
+    g_sceneCandidateHeight = (int)targetInfo->height;
     __sync_fetch_and_add(&g_sceneViewportBeginAttempts, 1u);
     const bool started = BeginSceneResolutionRedirectForRenderTarget(
         GL_FRAMEBUFFER, (GLuint)drawFbo, (int)targetInfo->width,
@@ -3367,72 +3381,93 @@ static bool ProbeDrawFramebufferStatus(GLuint framebuffer, GLenum* status,
 static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
 {
     const GLuint original = (GLuint)frame.drawFbo;
-    if (original == 0)
+    snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+        "captured destination pending validation");
+    if (original == 0) {
+        snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+            "captured EGL default framebuffer");
         return original;
+    }
 
-    // glIsFramebuffer only says that the name is still an FBO object. It does
-    // not say that the object has valid color/depth attachments. The latest
-    // device trace showed a live FBO 86 with status 0x8CD7 and no attachments,
-    // while the active native RenderWare target was complete FBO 89.
+    // A live FBO name can still have no attachments. Probe it before choosing
+    // whether to preserve it or replace it with the bind-time RenderWare target.
     const bool originalExists = glIsFramebuffer(original) == GL_TRUE;
     GLenum originalStatus = 0;
     GLint originalObservedBinding = -1, originalRestoredBinding = -1;
     if (originalExists) {
         if (!ProbeDrawFramebufferStatus(original, &originalStatus,
                 &originalObservedBinding, &originalRestoredBinding)) {
+            snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+                "captured FBO probe could not safely bind/restore");
             logger->Error("[AML FSR] Could not safely probe captured destination FBO=%u (status=0x%X bound=%d restored=%d); keeping native destination",
                 original, (unsigned int)originalStatus,
                 originalObservedBinding, originalRestoredBinding);
             return original;
         }
-        if (originalStatus == GL_FRAMEBUFFER_COMPLETE)
+        if (originalStatus == GL_FRAMEBUFFER_COMPLETE) {
+            snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+                "captured destination framebuffer is complete");
             return original;
+        }
     }
 
-    // The replacement is eligible only if it is the currently selected native
-    // backTarget, in the exact EGL context/surface and at the captured size.
-    // This avoids substituting an unrelated but otherwise complete FBO.
+    // This resolver executes at the present boundary. RenderQueue's selected
+    // target is thread-local and may no longer be readable here. Use the exact
+    // target/FBO/context/size snapshot captured when its attachment was checked.
     const EGLContext context = eglGetCurrentContext();
     const EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
     if (context == EGL_NO_CONTEXT || context != frame.context ||
-        surface == EGL_NO_SURFACE || surface != frame.surface ||
-        !g_renderThreadTargetKnown)
+        surface == EGL_NO_SURFACE || surface != frame.surface) {
+        snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+            "candidate rejected: EGL context or draw surface changed");
         return original;
+    }
 
-    const uintptr_t selectedTarget = GetRenderTargetForCurrentGlThread();
+    const uintptr_t candidateTarget = g_sceneCandidateRwTarget;
     const uintptr_t nativeBackTarget = ReadAltBackTargetGlobal();
-    if (!selectedTarget || selectedTarget != nativeBackTarget ||
-        selectedTarget != g_sceneCandidateRwTarget ||
+    if (!candidateTarget || candidateTarget != nativeBackTarget ||
         g_sceneCandidateContext != frame.context ||
-        !g_sceneCandidateFbo || g_sceneCandidateFbo == original)
+        !g_sceneCandidateFbo || g_sceneCandidateFbo == original) {
+        snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+            "candidate rejected: saved target is not current native backTarget");
         return original;
-
-    RenderTargetInfo* targetInfo = FindRecordedRenderTarget(selectedTarget);
-    if (!targetInfo || targetInfo->width != (unsigned int)frame.width ||
-        targetInfo->height != (unsigned int)frame.height)
+    }
+    if (g_sceneCandidateWidth != frame.width ||
+        g_sceneCandidateHeight != frame.height) {
+        snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+            "candidate rejected: saved target dimensions do not match scene");
         return original;
+    }
 
     const GLuint candidate = g_sceneCandidateFbo;
-    if (glIsFramebuffer(candidate) != GL_TRUE)
+    if (glIsFramebuffer(candidate) != GL_TRUE) {
+        snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+            "candidate rejected: saved RenderWare FBO no longer exists");
         return original;
+    }
 
     GLenum candidateStatus = 0;
     GLint candidateObservedBinding = -1, candidateRestoredBinding = -1;
     if (!ProbeDrawFramebufferStatus(candidate, &candidateStatus,
             &candidateObservedBinding, &candidateRestoredBinding) ||
         candidateStatus != GL_FRAMEBUFFER_COMPLETE) {
-        logger->Error("[AML FSR] Captured destination FBO=%u %s (status=0x%X); active RenderWare candidate FBO=%u rejected (status=0x%X bound=%d restored=%d)",
+        snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+            "candidate rejected: RenderWare FBO is not complete");
+        logger->Error("[AML FSR] Captured destination FBO=%u %s (status=0x%X); RenderWare snapshot FBO=%u rejected (status=0x%X bound=%d restored=%d target=%p size=%dx%d)",
             original, originalExists ? "is incomplete" : "was retired",
             (unsigned int)originalStatus, candidate,
-            (unsigned int)candidateStatus,
-            candidateObservedBinding, candidateRestoredBinding);
+            (unsigned int)candidateStatus, candidateObservedBinding,
+            candidateRestoredBinding, (void*)candidateTarget,
+            g_sceneCandidateWidth, g_sceneCandidateHeight);
         return original;
     }
 
     frame.destinationRetargeted = true;
-    logger->Info("[AML FSR] Captured destination FBO=%u %s (status=0x%X); safely retargeted to complete active RenderWare FBO=%u (target=%p size=%dx%d context=%p)",
+    snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+        "retargeted to complete bind-time RenderWare FBO");
+    logger->Info("[AML FSR] Captured destination FBO=%u %s (status=0x%X); retargeted using verified RenderWare snapshot FBO=%u (target=%p size=%dx%d context=%p)",
         original, originalExists ? "is incomplete" : "was retired",
-        (unsigned int)originalStatus, candidate, (void*)selectedTarget,
+        (unsigned int)originalStatus, candidate, (void*)candidateTarget,
         frame.width, frame.height, (void*)context);
     return candidate;
 }
