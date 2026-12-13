@@ -46,3 +46,10 @@ This change does not alter the GTA loading-complete event gate, shader compilati
 
 VALIDATION LIMIT
 This is a recovery candidate, not a confirmed device fix. CI success proves compilation and artifact creation only. Device validation must confirm that the 3D scene renders after launch and continues moving after pause/resume. Check the diagnostic line "EGL resume native-present guard"; a successful cycle should show at least one surface transition and a matching successful native-present release, with pending=NO after recovery.
+
+STABLE #681 GAMEPLAY RE-ARM GATE RESTORED
+Follow-up candidate: d940bb1b5c989aa6f1f4ec48caef4a7471b95441
+
+The #681 guard was restored in TryRearmSceneResolutionRedirectForNextFrame(): FSR re-arm is allowed only when the previously presented frame has at least 12 triangle-family draws and at least 1,200 vertices. Low-geometry/loading/menu/UI frames remain native instead of blindly inheriting the last FSR redirect. This preserves the guarded FBO-0 context/surface/viewport checks, EGL resume native-present guard, and post-load shader initialization gate.
+
+This is intended to remove the later regression that dropped the stable #681 re-arm complexity test. CI cannot prove visual recovery; no additional device log is required for this candidate.
