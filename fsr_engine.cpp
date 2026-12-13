@@ -472,52 +472,79 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
         return false;
     }
 
-    // Allocate the internal output framebuffer before comparing object names.
-    // At first use g_outputFramebuffer is 0, which is also the valid EGL
-    // default framebuffer passed by the live presentation probe. Comparing
-    // before allocation falsely reports an alias and rejects every first frame.
+    // Allocate output targets before checking aliases. The default EGL
+    // framebuffer is name 0 and is a valid destination for presentation.
     if (!EnsureOutputTargets(outputWidth, outputHeight)) return false;
 
-    if (sourceTexture == g_intermediateTexture || sourceTexture == g_outputTexture)
-    {
+    // Validate both compute programs before touching caller GL state. A rare
+    // context transition/context-name reuse can leave the cached C++ context
+    // pointer unchanged while the underlying GL program objects are no longer
+    // valid. If that happens, abandon the stale names and rebuild once.
+    auto ValidatePrograms = [&](char* message, size_t messageSize) -> bool {
+        GLint easuLinkStatus = GL_FALSE, rcasLinkStatus = GL_FALSE;
+        const GLboolean easuValid = g_easuProgram ? glIsProgram(g_easuProgram) : GL_FALSE;
+        const GLenum easuCheckError = glGetError();
+        if (easuValid && easuCheckError == GL_NO_ERROR)
+            glGetProgramiv(g_easuProgram, GL_LINK_STATUS, &easuLinkStatus);
+        const GLenum easuLinkError = glGetError();
+
+        const GLboolean rcasValid = g_rcasProgram ? glIsProgram(g_rcasProgram) : GL_FALSE;
+        const GLenum rcasCheckError = glGetError();
+        if (rcasValid && rcasCheckError == GL_NO_ERROR)
+            glGetProgramiv(g_rcasProgram, GL_LINK_STATUS, &rcasLinkStatus);
+        const GLenum rcasLinkError = glGetError();
+
+        const bool valid = easuValid && easuLinkStatus == GL_TRUE &&
+            easuCheckError == GL_NO_ERROR && easuLinkError == GL_NO_ERROR &&
+            rcasValid && rcasLinkStatus == GL_TRUE &&
+            rcasCheckError == GL_NO_ERROR && rcasLinkError == GL_NO_ERROR;
+        if (!valid && message && messageSize) {
+            snprintf(message, messageSize,
+                "EASU=%u valid=%s linked=%s GL=0x%X/0x%X RCAS=%u valid=%s linked=%s GL=0x%X/0x%X context=%p",
+                (unsigned int)g_easuProgram, easuValid ? "YES" : "NO",
+                easuLinkStatus == GL_TRUE ? "YES" : "NO",
+                (unsigned int)easuCheckError, (unsigned int)easuLinkError,
+                (unsigned int)g_rcasProgram, rcasValid ? "YES" : "NO",
+                rcasLinkStatus == GL_TRUE ? "YES" : "NO",
+                (unsigned int)rcasCheckError, (unsigned int)rcasLinkError,
+                (void*)eglGetCurrentContext());
+        }
+        return valid;
+    };
+
+    char validationError[256] = {};
+    if (!ValidatePrograms(validationError, sizeof(validationError))) {
+        logger->Error("[FSR] Cached compute program validation failed; rebuilding once: %s",
+            validationError);
+
+        // Do not delete names that may belong to a stale/replaced GL context.
+        // The driver owns their lifetime; clear only our cached identifiers.
+        g_easuProgram = g_rcasProgram = g_constantsBuffer = 0;
+        g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
+        g_outputWidth = g_outputHeight = 0;
+        g_initialized = false;
+        g_initializedContext = EGL_NO_CONTEXT;
+
+        if (!FSR_Initialize()) return false;
+        if (!EnsureOutputTargets(outputWidth, outputHeight)) return false;
+
+        validationError[0] = '\\0';
+        if (!ValidatePrograms(validationError, sizeof(validationError))) {
+            char message[320] = {};
+            snprintf(message, sizeof(message),
+                "FSR programs remain invalid after one rebuild: %s", validationError);
+            SetError(message);
+            return false;
+        }
+        logger->Info("[FSR] Cached EASU/RCAS objects rebuilt successfully in current EGL context");
+    }
+
+    if (sourceTexture == g_intermediateTexture || sourceTexture == g_outputTexture) {
         SetError("FSR source texture aliases an internal pipeline texture");
         return false;
     }
-    if (destinationFramebuffer == g_outputFramebuffer)
-    {
+    if (destinationFramebuffer == g_outputFramebuffer) {
         SetError("Destination framebuffer aliases the FSR output framebuffer");
-        return false;
-    }
-
-    // Validate both programs before touching caller GL state. A stale or
-    // context-invalid object must never reach glDispatchCompute.
-    const EGLContext validationContext = eglGetCurrentContext();
-    GLint easuLinkStatus = GL_FALSE, rcasLinkStatus = GL_FALSE;
-    const GLboolean easuValid = g_easuProgram ? glIsProgram(g_easuProgram) : GL_FALSE;
-    const GLenum easuCheckError = glGetError();
-    if (easuValid && easuCheckError == GL_NO_ERROR)
-        glGetProgramiv(g_easuProgram, GL_LINK_STATUS, &easuLinkStatus);
-    const GLenum easuLinkError = glGetError();
-    const GLboolean rcasValid = g_rcasProgram ? glIsProgram(g_rcasProgram) : GL_FALSE;
-    const GLenum rcasCheckError = glGetError();
-    if (rcasValid && rcasCheckError == GL_NO_ERROR)
-        glGetProgramiv(g_rcasProgram, GL_LINK_STATUS, &rcasLinkStatus);
-    const GLenum rcasLinkError = glGetError();
-    if (!easuValid || easuLinkStatus != GL_TRUE || easuCheckError != GL_NO_ERROR ||
-        easuLinkError != GL_NO_ERROR || !rcasValid || rcasLinkStatus != GL_TRUE ||
-        rcasCheckError != GL_NO_ERROR || rcasLinkError != GL_NO_ERROR)
-    {
-        char message[256] = {};
-        snprintf(message, sizeof(message),
-            "FSR program validation rejected before GL state changes: EASU=%u valid=%s linked=%s GL=0x%X/0x%X RCAS=%u valid=%s linked=%s GL=0x%X/0x%X context=%p",
-            (unsigned int)g_easuProgram, easuValid ? "YES" : "NO",
-            easuLinkStatus == GL_TRUE ? "YES" : "NO",
-            (unsigned int)easuCheckError, (unsigned int)easuLinkError,
-            (unsigned int)g_rcasProgram, rcasValid ? "YES" : "NO",
-            rcasLinkStatus == GL_TRUE ? "YES" : "NO",
-            (unsigned int)rcasCheckError, (unsigned int)rcasLinkError,
-            (void*)validationContext);
-        SetError(message);
         return false;
     }
 
