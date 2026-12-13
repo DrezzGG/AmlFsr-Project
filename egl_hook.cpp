@@ -98,7 +98,6 @@ static const unsigned int kRenderTraceCaptureFrames = 600;
 static unsigned int g_presentedFrames = 0;
 static bool g_traceSnapshotWritten = false;
 static int g_logSaveState = 0;
-static unsigned int g_logSaveProgress = 0;
 static bool g_fsrSelfTestDone = false;
 static bool g_fsrSelfTestPassed = false;
 static char g_fsrSelfTestDetails[256] = "NOT RUN";
@@ -179,10 +178,11 @@ static void DrawDiagnosticStatusOverlay(EGLDisplay display, EGLSurface surface)
     char message[40] = {};
     if (g_logSaveState == 2) snprintf(message, sizeof(message), "Log Sudah Selesai");
     else if (g_logSaveState == 3) snprintf(message, sizeof(message), "Log Gagal Disimpan");
-    else {
-        unsigned int percent = g_logSaveState == 1 ? g_logSaveProgress : (g_presentedFrames * 100u) / kRenderTraceCaptureFrames;
-        if (percent > 99u) percent = 99u;
-        snprintf(message, sizeof(message), "Loading Log %03u%%", percent);
+    else if (g_logSaveState == 1) {
+        // Synchronous save: 0% remains until all sections close and the final marker verifies.
+        snprintf(message, sizeof(message), "Loading Log 000%%");
+    } else {
+        snprintf(message, sizeof(message), "Collecting Data");
     }
 
     const int scale = 3;
@@ -645,7 +645,7 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     // If the game keeps its RenderWare scene target bound through presentation,
     // finish EASU+RCAS before the EGL surface is swapped.
     EndSceneResolutionRedirectAtFrameBoundary();
-    const bool captureBoundary = g_renderTraceInstalled && !g_traceSnapshotWritten;
+    const bool captureBoundary = g_renderTraceInstalled && !g_traceSnapshotWritten && g_logSaveState != 3;
     // The final diagnostic needs the newest pre-swap state, not 180 identical
     // per-frame probes. Capture only on the frame expected to finish the window;
     // if eglSwapBuffers fails, the next attempt captures again.
@@ -704,13 +704,10 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
         if (g_presentedFrames >= kRenderTraceCaptureFrames && !g_traceSnapshotWritten)
         {
             g_logSaveState = 1;
-            g_logSaveProgress = 10;
             const bool traceOk = AppendRenderTraceDiagnostic();
-            g_logSaveProgress = 45;
             const bool boundaryOk = AppendPresentationBoundaryDiagnostic();
             DisableRenderTraceCapture();
             g_traceSnapshotWritten = traceOk && boundaryOk;
-            g_logSaveProgress = 75;
             const bool progressOk = AppendRenderTraceProgressDiagnostic();
             bool markerOk = false;
             char diagnosticPath[1200] = {};
@@ -740,7 +737,6 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
                 }
             }
             if (traceOk && boundaryOk && progressOk && markerOk) {
-                g_logSaveProgress = 100;
                 g_logSaveState = 2;
                 g_traceSnapshotWritten = true;
                 logger->Info("[AML FSR] DIAGNOSTIC_INTEGRITY_OK: all sections flushed, closed and completion marker verified");
