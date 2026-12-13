@@ -1229,10 +1229,10 @@ void SceneResolutionRedirectOnEglSurfaceTransition(
     if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
         FILE* file = fopen(path, "a");
         if (file) {
-            fprintf(file, "\\n[FSR EGL Native-Present Recovery Armed]\\n");
-            fprintf(file, "Context=%p previous draw surface=%p new draw surface=%p\\n",
+            fprintf(file, "\n[FSR EGL Native-Present Recovery Armed]\n");
+            fprintf(file, "Context=%p previous draw surface=%p new draw surface=%p\n",
                 (void*)context, (void*)previousSurface, (void*)newSurface);
-            fprintf(file, "Action: bypass private scene redirect until one successful native eglSwapBuffers\\n");
+            fprintf(file, "Action: bypass private scene redirect until one successful native eglSwapBuffers\n");
             fflush(file);
             fclose(file);
         }
@@ -4169,14 +4169,14 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectRearmAttempts, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectRearmSuccess, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectRearmRejected, __ATOMIC_RELAXED));
-    fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
+    fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\\n",
         __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
     fprintf(f,"EGL resume native-present guard: surface transitions=%u redirect attempts bypassed=%u successful native-present releases=%u pending=%s\\n",
         __atomic_load_n(&g_sceneResumeNativeSurfaceTransitions, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneResumeNativePresentSkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneResumeNativePresentReleases, __ATOMIC_RELAXED),
         g_sceneResumeNativePresentPending ? "YES" : "NO");
-        __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
     fprintf(f,"Default-target rebinds kept inside active frame=%u (FSR closes only at successful present boundary)\n",
         __atomic_load_n(&g_sceneRedirectBackbufferRebinds, __ATOMIC_RELAXED));
     fprintf(f,"Rejected: draw=false=%u FSR-disabled=%u already-active=%u no-context=%u no-surface=%u surface-query=%u framebuffer-state=%u invalid-scale=%u FSR-init=%u target-allocation=%u\n",
