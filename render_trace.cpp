@@ -210,9 +210,20 @@ static thread_local bool g_sceneRedirectConsumedForPresent = false;
 static thread_local unsigned int g_presentDrawCalls = 0;
 static thread_local unsigned int g_presentTriangleDrawCalls = 0;
 static thread_local unsigned long long g_presentTriangleVertices = 0;
+// Preserve primitive topology separately: GTA's RenderQueue trace shows
+// GL_TRIANGLE_STRIP (0x0005) draws, which the conservative GL_TRIANGLES-only
+// gameplay gate does not count. This is telemetry only; it never enables redirect.
+static thread_local unsigned int g_presentTriangleStripDrawCalls = 0;
+static thread_local unsigned long long g_presentTriangleStripVertices = 0;
+static thread_local unsigned int g_presentTriangleFanDrawCalls = 0;
+static thread_local unsigned long long g_presentTriangleFanVertices = 0;
 static thread_local unsigned int g_lastPresentedDrawCalls = 0;
 static thread_local unsigned int g_lastPresentedTriangleDrawCalls = 0;
 static thread_local unsigned long long g_lastPresentedTriangleVertices = 0;
+static thread_local unsigned int g_lastPresentedTriangleStripDrawCalls = 0;
+static thread_local unsigned long long g_lastPresentedTriangleStripVertices = 0;
+static thread_local unsigned int g_lastPresentedTriangleFanDrawCalls = 0;
+static thread_local unsigned long long g_lastPresentedTriangleFanVertices = 0;
 static volatile unsigned int g_gameplayGateEligibleFrames = 0;
 static volatile unsigned int g_gameplayGateRejectedFrames = 0;
 static volatile unsigned int g_sceneRedirectPresentLimitSkips = 0;
@@ -676,9 +687,17 @@ void SceneResolutionRedirectOnSuccessfulPresent()
     g_lastPresentedDrawCalls = g_presentDrawCalls;
     g_lastPresentedTriangleDrawCalls = g_presentTriangleDrawCalls;
     g_lastPresentedTriangleVertices = g_presentTriangleVertices;
+    g_lastPresentedTriangleStripDrawCalls = g_presentTriangleStripDrawCalls;
+    g_lastPresentedTriangleStripVertices = g_presentTriangleStripVertices;
+    g_lastPresentedTriangleFanDrawCalls = g_presentTriangleFanDrawCalls;
+    g_lastPresentedTriangleFanVertices = g_presentTriangleFanVertices;
     g_presentDrawCalls = 0;
     g_presentTriangleDrawCalls = 0;
     g_presentTriangleVertices = 0;
+    g_presentTriangleStripDrawCalls = 0;
+    g_presentTriangleStripVertices = 0;
+    g_presentTriangleFanDrawCalls = 0;
+    g_presentTriangleFanVertices = 0;
     g_sceneRedirectConsumedForPresent = false;
     __sync_fetch_and_add(&g_sceneRedirectPresentResets, 1u);
 }
@@ -1782,6 +1801,12 @@ SDECL_HOOK(void, GlDrawArrays, GLenum mode, GLint first, GLsizei count)
     if (mode == GL_TRIANGLES && count >= 24) {
         ++g_presentTriangleDrawCalls;
         g_presentTriangleVertices += (unsigned int)count;
+    } else if (mode == GL_TRIANGLE_STRIP && count >= 3) {
+        ++g_presentTriangleStripDrawCalls;
+        g_presentTriangleStripVertices += (unsigned int)count;
+    } else if (mode == GL_TRIANGLE_FAN && count >= 3) {
+        ++g_presentTriangleFanDrawCalls;
+        g_presentTriangleFanVertices += (unsigned int)count;
     }
     if (!g_captureRenderDiagnostics) { GlDrawArrays(mode, first, count); return; }
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
@@ -1798,6 +1823,12 @@ SDECL_HOOK(void, GlDrawElements, GLenum mode, GLsizei count, GLenum type, const 
     if (mode == GL_TRIANGLES && count >= 24) {
         ++g_presentTriangleDrawCalls;
         g_presentTriangleVertices += (unsigned int)count;
+    } else if (mode == GL_TRIANGLE_STRIP && count >= 3) {
+        ++g_presentTriangleStripDrawCalls;
+        g_presentTriangleStripVertices += (unsigned int)count;
+    } else if (mode == GL_TRIANGLE_FAN && count >= 3) {
+        ++g_presentTriangleFanDrawCalls;
+        g_presentTriangleFanVertices += (unsigned int)count;
     }
     if (!g_captureRenderDiagnostics) { GlDrawElements(mode, count, type, indices); return; }
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
@@ -2972,6 +3003,9 @@ void AppendRenderTraceDiagnostic()
         g_lastPresentedTriangleVertices,
         __atomic_load_n(&g_gameplayGateEligibleFrames, __ATOMIC_RELAXED),
         __atomic_load_n(&g_gameplayGateRejectedFrames, __ATOMIC_RELAXED));
+    fprintf(f,"Primitive telemetry (not used to enable redirect): TRIANGLE_STRIP draws=%u vertices=%llu; TRIANGLE_FAN draws=%u vertices=%llu\n",
+        g_lastPresentedTriangleStripDrawCalls, g_lastPresentedTriangleStripVertices,
+        g_lastPresentedTriangleFanDrawCalls, g_lastPresentedTriangleFanVertices);
     fprintf(f,"[Verified Default Backbuffer Redirect Trigger]\n");
     fprintf(f,"callsite=libGTASA.so+0x1D0FAF checks=%u matches=%u begin-attempts=%u begin-success=%u rejected=%u\n",
         __atomic_load_n(&g_defaultBackbufferBindChecks, __ATOMIC_RELAXED),
