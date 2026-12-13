@@ -18,7 +18,8 @@
 
 static unsigned long long GetMonotonicTimestampNs();
 
-static const bool kEnableSceneRedirectForDiagnosticBuild = false; // Safe rollback: the backbuffer fallback is not yet proven to capture the complete live RenderWare scene.
+static const bool kEnableSceneRedirectForDiagnosticBuild = true; // Gated experiment: redirect only the verified native backTarget.
+static const bool kEnableDefaultBackbufferRedirectFallback = false;
 
 #ifndef AML_FSR_BUILD_ID
 #define AML_FSR_BUILD_ID "UNKNOWN_BUILD"
@@ -1536,13 +1537,15 @@ SDECL_HOOK(void, GlBindFramebuffer, GLenum target, GLuint framebuffer)
     const uintptr_t selectingTarget = GetRenderTargetForCurrentGlThread();
     RenderTargetInfo* selectingInfo = FindRecordedRenderTarget(selectingTarget);
     const EGLContext currentContext = eglGetCurrentContext();
+    // Only the native backTarget was observed to contain the active full-size
+    // scene FBO (1464x720). Require the RenderQueue thread's explicit target
+    // state so transient same-sized RenderWare targets cannot start FSR.
+    const uintptr_t nativeBackTarget = ReadAltBackTargetGlobal();
+    const bool nativeBackTargetSelected = g_renderThreadTargetKnown &&
+        nativeBackTarget != 0 && selectingTarget == nativeBackTarget;
     const bool candidateBind = !g_sceneRedirectActive && affectsDraw &&
-        framebuffer != 0 && selectingTarget && selectingInfo &&
-        selectingInfo->width > 0 && selectingInfo->height > 0 &&
-        (g_rqSelectInProgressTarget != 0 || selectingTarget == g_currentRwTarget ||
-         (selectingTarget == g_sceneCandidateRwTarget &&
-          framebuffer == g_sceneCandidateFbo &&
-          currentContext == g_sceneCandidateContext));
+        framebuffer != 0 && selectingInfo && nativeBackTargetSelected &&
+        selectingInfo->width > 0 && selectingInfo->height > 0;
 
     GlBindFramebuffer(target, framebuffer);
 
@@ -1551,8 +1554,9 @@ SDECL_HOOK(void, GlBindFramebuffer, GLenum target, GLuint framebuffer)
     // rebinds FBO 0 from libGTASA.so+0x1D0FAF once per frame. RenderWare target
     // selection is null on this binary, so use this verified callsite only as
     // a guarded fallback. Begin performs EGL, viewport, sample and FBO checks.
-    if (!g_sceneRedirectActive && affectsDraw && target == GL_FRAMEBUFFER &&
-        framebuffer == 0 && IsKnownGameBackbufferBindCallsite(caller)) {
+    if (kEnableDefaultBackbufferRedirectFallback && !g_sceneRedirectActive &&
+        affectsDraw && target == GL_FRAMEBUFFER && framebuffer == 0 &&
+        IsKnownGameBackbufferBindCallsite(caller)) {
         // The verified callsite is also used by the menu compositor. Only enter
         // FSR after the preceding presented frame contains substantial 3D
         // triangle work; menu and loading frames remain native-resolution.
@@ -1658,12 +1662,14 @@ static bool TryBeginSceneResolutionRedirectFromViewport(
     __sync_fetch_and_add(&g_sceneViewportChecks, 1u);
 
     const uintptr_t selectedTarget = GetRenderTargetForCurrentGlThread();
+    const uintptr_t nativeBackTarget = ReadAltBackTargetGlobal();
     g_sceneViewportLastRwTarget = selectedTarget;
     g_sceneViewportLastRect[0] = x;
     g_sceneViewportLastRect[1] = y;
     g_sceneViewportLastRect[2] = width;
     g_sceneViewportLastRect[3] = height;
-    if (!selectedTarget) {
+    if (!g_renderThreadTargetKnown || !nativeBackTarget ||
+        selectedTarget != nativeBackTarget) {
         __sync_fetch_and_add(&g_sceneViewportNoTarget, 1u);
         return false;
     }
