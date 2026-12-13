@@ -830,7 +830,8 @@ static void EndSceneResolutionRedirect()
                 } else {
                     logger->Error("[AML FSR] Linear fallback blit failed: GL=0x%X",
                         (unsigned int)fallbackError);
-                    while (glGetError() != GL_NO_ERROR) {}
+                    if (DrainGlErrorsBounded() == 32)
+                        logger->Error("[AML FSR] GL error queue did not clear after 32 reads during linear fallback recovery; continuing safely");
                 }
             } else {
                 logger->Error("[AML FSR] Linear fallback skipped: read FBO status=0x%X draw FBO status=0x%X",
