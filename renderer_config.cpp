@@ -13,6 +13,8 @@ static bool g_fsrEnabled = true;
 static int g_fsrSharpnessPercent = 10;
 static int g_fsrScalePercent = 75;
 static bool g_configInitialized = false;
+// Release/acquire generation lets the render thread observe settings changes made by the SAUtils menu thread.
+static unsigned int g_fsrModeGeneration = 0;
 
 static bool MakeDirectory(const char* path)
 {
@@ -102,6 +104,7 @@ const char* GetFSRPresetName(int preset)
 
 float GetFSRScale() { return (float)g_fsrScalePercent / 100.0f; }
 bool IsFSREnabled() { return g_fsrEnabled; }
+unsigned int GetFSRModeGeneration() { return __atomic_load_n(&g_fsrModeGeneration, __ATOMIC_ACQUIRE); }
 int GetFSRPreset() { return g_fsrPreset; }
 int GetFSRMode() { return g_fsrEnabled ? g_fsrPreset + 1 : 0; }
 int GetFSRSharpnessPercent() { return g_fsrSharpnessPercent; }
@@ -405,11 +408,18 @@ bool SetFSREnabled(bool enabled) { g_fsrEnabled = enabled; return true; }
 bool SetFSRMode(int mode)
 {
     if (mode < 0 || mode > FSR_PRESET_COUNT) return false;
+    const int previousMode = GetFSRMode();
     static const int scales[FSR_PRESET_COUNT] = { 85, 75, 67, 50 };
-    if (mode == 0) { g_fsrEnabled = false; return true; }
-    g_fsrEnabled = true;
-    g_fsrPreset = mode - 1;
-    g_fsrScalePercent = scales[g_fsrPreset];
+    if (mode == 0) {
+        g_fsrEnabled = false;
+    } else {
+        g_fsrEnabled = true;
+        g_fsrPreset = mode - 1;
+        g_fsrScalePercent = scales[g_fsrPreset];
+    }
+    // Publish all mode/scale writes before the render thread observes the new generation.
+    if (previousMode != mode)
+        __atomic_add_fetch(&g_fsrModeGeneration, 1u, __ATOMIC_RELEASE);
     return true;
 }
 
