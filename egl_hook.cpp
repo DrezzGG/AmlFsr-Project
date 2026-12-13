@@ -94,7 +94,7 @@ static bool g_contextProbeDone = false;
 static EGLContext g_lastObservedContext = EGL_NO_CONTEXT;
 static EGLContext g_pendingDestroyedContext = EGL_NO_CONTEXT;
 static bool g_renderTraceInstalled = false;
-static const unsigned int kRenderTraceCaptureFrames = 180;
+static const unsigned int kRenderTraceCaptureFrames = 600;
 static unsigned int g_presentedFrames = 0;
 static bool g_traceSnapshotWritten = false;
 static bool g_fsrSelfTestDone = false;
@@ -687,17 +687,17 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     if (result == EGL_TRUE && captureBoundary)
     {
         ++g_presentedFrames;
-        // Capture a shorter gameplay window, then disable expensive diagnostics.
-        // 180 successful presents are enough to reveal persistent target-selection
-        // behavior while reducing the time spent in per-draw instrumentation.
-        if (g_presentedFrames == kRenderTraceCaptureFrames)
-            AppendRenderTraceProgressDiagnostic();
+        // Capture a longer gameplay window so target-selection changes have time to appear.
+        // The top-left overlay uses this same frame limit and therefore stays in sync.
         if (g_presentedFrames >= kRenderTraceCaptureFrames && !g_traceSnapshotWritten)
         {
             AppendRenderTraceDiagnostic();
             AppendPresentationBoundaryDiagnostic();
             DisableRenderTraceCapture();
             g_traceSnapshotWritten = true;
+            // Write progress AFTER the final snapshot and state transition. This avoids
+            // a stale "Final snapshot written: NO" line in an otherwise completed log.
+            AppendRenderTraceProgressDiagnostic();
             logger->Info("[AML FSR] Gameplay-window render trace and pre-swap boundary snapshot written after %u successful presents",
                 g_presentedFrames);
         }
