@@ -112,6 +112,90 @@ static GLint g_presentBlueBits = -1, g_presentAlphaBits = -1;
 static GLint g_presentDepthBits = -1, g_presentStencilBits = -1;
 static GLenum g_presentGlError = GL_NO_ERROR;
 
+static unsigned long long g_perfFrameIntervalsNs[kRenderTraceCaptureFrames] = {};
+static unsigned long long g_perfSwapDurationsNs[kRenderTraceCaptureFrames] = {};
+static unsigned int g_perfSampleCount = 0;
+static unsigned long long g_perfLastSwapStartNs = 0;
+
+static unsigned long long PerfMonotonicNs()
+{
+    struct timespec ts = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (unsigned long long)ts.tv_sec * 1000000000ULL +
+           (unsigned long long)ts.tv_nsec;
+}
+
+static bool AppendFpsMsDiagnostic()
+{
+    char path[1200] = {};
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) return false;
+    FILE* file = fopen(path, "a");
+    if (!file) return false;
+
+    unsigned long long intervals[kRenderTraceCaptureFrames] = {};
+    unsigned long long swapTimes[kRenderTraceCaptureFrames] = {};
+    const unsigned int count = g_perfSampleCount;
+    unsigned long long totalInterval = 0, totalSwap = 0;
+    unsigned long long minInterval = ~0ULL, maxInterval = 0;
+    unsigned long long minSwap = ~0ULL, maxSwap = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        intervals[i] = g_perfFrameIntervalsNs[i];
+        swapTimes[i] = g_perfSwapDurationsNs[i];
+        totalInterval += intervals[i];
+        totalSwap += swapTimes[i];
+        if (intervals[i] < minInterval) minInterval = intervals[i];
+        if (intervals[i] > maxInterval) maxInterval = intervals[i];
+        if (swapTimes[i] < minSwap) minSwap = swapTimes[i];
+        if (swapTimes[i] > maxSwap) maxSwap = swapTimes[i];
+    }
+
+    // Sort bounded copies only once, when the diagnostic snapshot is written.
+    for (unsigned int i = 1; i < count; ++i) {
+        const unsigned long long iv = intervals[i];
+        unsigned int j = i;
+        while (j > 0 && intervals[j - 1] > iv) {
+            intervals[j] = intervals[j - 1];
+            --j;
+        }
+        intervals[j] = iv;
+        const unsigned long long sv = swapTimes[i];
+        j = i;
+        while (j > 0 && swapTimes[j - 1] > sv) {
+            swapTimes[j] = swapTimes[j - 1];
+            --j;
+        }
+        swapTimes[j] = sv;
+    }
+
+    fprintf(file, "\\n[FPS & MS Performance - EGL Swap Sampling]\\n");
+    fprintf(file, "Samples: %u successful frame intervals\\n", count);
+    if (count > 0) {
+        const double avgFrameMs = (double)totalInterval / (double)count / 1000000.0;
+        const double avgFps = avgFrameMs > 0.0 ? 1000.0 / avgFrameMs : 0.0;
+        const unsigned int p95Index = (count * 95u + 99u) / 100u - 1u;
+        const unsigned int p99Index = (count * 99u + 99u) / 100u - 1u;
+        const double p95Ms = (double)intervals[p95Index] / 1000000.0;
+        const double p99Ms = (double)intervals[p99Index] / 1000000.0;
+        const double low1Fps = p99Ms > 0.0 ? 1000.0 / p99Ms : 0.0;
+        fprintf(file, "Average FPS: %.2f\\nAverage frame time: %.3f ms\\n", avgFps, avgFrameMs);
+        fprintf(file, "Frame time P95: %.3f ms\\nFrame time P99: %.3f ms\\nEstimated 1%% low FPS: %.2f\\n", p95Ms, p99Ms, low1Fps);
+        fprintf(file, "Frame interval min/max: %.3f / %.3f ms\\n",
+            (double)minInterval / 1000000.0, (double)maxInterval / 1000000.0);
+        const double avgSwapMs = (double)totalSwap / (double)count / 1000000.0;
+        fprintf(file, "CPU eglSwapBuffers average: %.3f ms\\nCPU eglSwapBuffers P95: %.3f ms\\n",
+            avgSwapMs, (double)swapTimes[p95Index] / 1000000.0);
+        fprintf(file, "CPU eglSwapBuffers min/max: %.3f / %.3f ms\\n",
+            (double)minSwap / 1000000.0, (double)maxSwap / 1000000.0);
+    } else {
+        fprintf(file, "No successful frame intervals captured.\\n");
+    }
+    fprintf(file, "GPU frame time: N/A (no non-blocking GPU timer query available)\\n");
+    fprintf(file, "Note: frame time is measured between EGL swap starts; swap duration is CPU-side blocking time, not GPU execution time.\\n");
+    const bool flushOk = fflush(file) == 0;
+    const int closeResult = fclose(file);
+    return flushOk && closeResult == 0;
+}
+
 
 // Draw a persistent diagnostic label directly onto the presented game frame.
 // Uses scissored color clears, so it does not depend on GTA HUD symbols/fonts.
@@ -645,6 +729,7 @@ static bool AppendRenderTraceProgressDiagnostic()
 
 SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
 {
+    const unsigned long long swapStartNs = PerfMonotonicNs();
     // If the game keeps its RenderWare scene target bound through presentation,
     // finish EASU+RCAS before the EGL surface is swapped.
     EndSceneResolutionRedirectAtFrameBoundary();
@@ -697,6 +782,21 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     if(captureBoundary)RenderTraceOnSwapBegin(display,surface);
     DrawDiagnosticStatusOverlay(display, surface);
     EGLBoolean result = EglSwapBuffers(display, surface);
+    const unsigned long long swapEndNs = PerfMonotonicNs();
+    if (result == EGL_TRUE && captureBoundary) {
+        if (g_perfLastSwapStartNs != 0 && g_perfSampleCount < kRenderTraceCaptureFrames) {
+            const unsigned long long interval = swapStartNs >= g_perfLastSwapStartNs
+                ? swapStartNs - g_perfLastSwapStartNs : 0;
+            const unsigned long long duration = swapEndNs >= swapStartNs
+                ? swapEndNs - swapStartNs : 0;
+            if (interval > 0) {
+                g_perfFrameIntervalsNs[g_perfSampleCount] = interval;
+                g_perfSwapDurationsNs[g_perfSampleCount] = duration;
+                ++g_perfSampleCount;
+            }
+        }
+        g_perfLastSwapStartNs = swapStartNs;
+    }
     if (result == EGL_TRUE) SceneResolutionRedirectOnSuccessfulPresent();
     if(captureBoundary)RenderTraceOnSwapEnd(result==EGL_TRUE);
     if (result == EGL_TRUE && captureBoundary)
@@ -709,12 +809,13 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
             g_logSaveState = 1;
             const bool traceOk = AppendRenderTraceDiagnostic();
             const bool boundaryOk = AppendPresentationBoundaryDiagnostic();
+            const bool perfOk = AppendFpsMsDiagnostic();
             DisableRenderTraceCapture();
             g_traceSnapshotWritten = traceOk && boundaryOk;
             const bool progressOk = AppendRenderTraceProgressDiagnostic();
             bool markerOk = false;
             char diagnosticPath[1200] = {};
-            if (traceOk && boundaryOk && progressOk &&
+            if (traceOk && boundaryOk && perfOk && progressOk &&
                 GetRendererFilePath("AmlFsr-Diagnostic.log", diagnosticPath, sizeof(diagnosticPath))) {
                 FILE* marker = fopen(diagnosticPath, "a");
                 if (marker) {
@@ -739,16 +840,16 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
                     }
                 }
             }
-            if (traceOk && boundaryOk && progressOk && markerOk) {
+            if (traceOk && boundaryOk && perfOk && progressOk && markerOk) {
                 g_logSaveState = 2;
                 g_traceSnapshotWritten = true;
                 logger->Info("[AML FSR] DIAGNOSTIC_INTEGRITY_OK: all sections flushed, closed and completion marker verified");
             } else {
                 g_logSaveState = 3;
                 g_traceSnapshotWritten = false;
-                logger->Error("[AML FSR] DIAGNOSTIC_INTEGRITY_FAILED: trace=%s boundary=%s progress=%s marker=%s",
+                logger->Error("[AML FSR] DIAGNOSTIC_INTEGRITY_FAILED: trace=%s boundary=%s perf=%s progress=%s marker=%s",
                     traceOk ? "OK" : "FAIL", boundaryOk ? "OK" : "FAIL",
-                    progressOk ? "OK" : "FAIL", markerOk ? "OK" : "FAIL");
+                    perfOk ? "OK" : "FAIL", progressOk ? "OK" : "FAIL", markerOk ? "OK" : "FAIL");
             }
             logger->Info("[AML FSR] Diagnostic finalization after %u successful presents", g_presentedFrames);
         }
