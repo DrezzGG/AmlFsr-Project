@@ -29,6 +29,9 @@ typedef void (GL_APIENTRYP PFN_DREZZ_BINDIMAGETEXTURE)(GLuint, GLuint, GLint, GL
 typedef void (GL_APIENTRYP PFN_DREZZ_DISPATCHCOMPUTE)(GLuint, GLuint, GLuint);
 typedef void (GL_APIENTRYP PFN_DREZZ_MEMORYBARRIER)(GLbitfield);
 typedef void (GL_APIENTRYP PFN_DREZZ_BLITFRAMEBUFFER)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+typedef GLsync (GL_APIENTRYP PFN_DREZZ_FENCESYNC)(GLenum, GLbitfield);
+typedef GLenum (GL_APIENTRYP PFN_DREZZ_CLIENTWAITSYNC)(GLsync, GLbitfield, GLuint64);
+typedef void (GL_APIENTRYP PFN_DREZZ_DELETESYNC)(GLsync);
 
 static PFN_DREZZ_TEXSTORAGE2D p_glTexStorage2D = NULL;
 static PFN_DREZZ_GETINTEGERI_V p_glGetIntegeri_v = NULL;
@@ -38,6 +41,9 @@ static PFN_DREZZ_BINDIMAGETEXTURE p_glBindImageTexture = NULL;
 static PFN_DREZZ_DISPATCHCOMPUTE p_glDispatchCompute = NULL;
 static PFN_DREZZ_MEMORYBARRIER p_glMemoryBarrier = NULL;
 static PFN_DREZZ_BLITFRAMEBUFFER p_glBlitFramebuffer = NULL;
+static PFN_DREZZ_FENCESYNC p_glFenceSync = NULL;
+static PFN_DREZZ_CLIENTWAITSYNC p_glClientWaitSync = NULL;
+static PFN_DREZZ_DELETESYNC p_glDeleteSync = NULL;
 
 #define glTexStorage2D p_glTexStorage2D
 #define glGetIntegeri_v p_glGetIntegeri_v
@@ -52,7 +58,8 @@ static bool LoadFsrGlesEntryPoints()
 {
     if (p_glTexStorage2D && p_glGetIntegeri_v && p_glBindSampler &&
         p_glBindBufferBase && p_glBindImageTexture && p_glDispatchCompute &&
-        p_glMemoryBarrier && p_glBlitFramebuffer) return true;
+        p_glMemoryBarrier && p_glBlitFramebuffer && p_glFenceSync &&
+        p_glClientWaitSync && p_glDeleteSync) return true;
 
     p_glTexStorage2D = (PFN_DREZZ_TEXSTORAGE2D)eglGetProcAddress("glTexStorage2D");
     p_glGetIntegeri_v = (PFN_DREZZ_GETINTEGERI_V)eglGetProcAddress("glGetIntegeri_v");
@@ -62,12 +69,16 @@ static bool LoadFsrGlesEntryPoints()
     p_glDispatchCompute = (PFN_DREZZ_DISPATCHCOMPUTE)eglGetProcAddress("glDispatchCompute");
     p_glMemoryBarrier = (PFN_DREZZ_MEMORYBARRIER)eglGetProcAddress("glMemoryBarrier");
     p_glBlitFramebuffer = (PFN_DREZZ_BLITFRAMEBUFFER)eglGetProcAddress("glBlitFramebuffer");
+    p_glFenceSync = (PFN_DREZZ_FENCESYNC)eglGetProcAddress("glFenceSync");
+    p_glClientWaitSync = (PFN_DREZZ_CLIENTWAITSYNC)eglGetProcAddress("glClientWaitSync");
+    p_glDeleteSync = (PFN_DREZZ_DELETESYNC)eglGetProcAddress("glDeleteSync");
 
     if (!p_glTexStorage2D || !p_glGetIntegeri_v || !p_glBindSampler ||
         !p_glBindBufferBase || !p_glBindImageTexture || !p_glDispatchCompute ||
-        !p_glMemoryBarrier || !p_glBlitFramebuffer)
+        !p_glMemoryBarrier || !p_glBlitFramebuffer || !p_glFenceSync ||
+        !p_glClientWaitSync || !p_glDeleteSync)
     {
-        SetError("Required GLES 3.2 entry point unavailable through eglGetProcAddress");
+        SetError("Required GLES 3.2 compute or sync entry point unavailable through eglGetProcAddress");
         return false;
     }
     return true;
@@ -87,7 +98,15 @@ struct FSRConstants
 
 static GLuint g_easuProgram = 0;
 static GLuint g_rcasProgram = 0;
-static GLuint g_constantsBuffer = 0;
+static const unsigned int kConstantsBufferRingSize = 4;
+static GLuint g_constantsBuffers[kConstantsBufferRingSize] = {};
+static GLsync g_constantsBufferFences[kConstantsBufferRingSize] = {};
+static bool g_constantsBufferSlotPoisoned[kConstantsBufferRingSize] = {};
+static unsigned int g_constantsBufferNextSlot = 0;
+static volatile unsigned int g_constantsBufferBusySkips = 0;
+static volatile unsigned int g_constantsBufferWaitFailures = 0;
+static volatile unsigned int g_constantsBufferFenceFailures = 0;
+static volatile unsigned int g_constantsBufferLastSlot = 0;
 static GLuint g_intermediateTexture = 0;
 static GLuint g_outputTexture = 0;
 static GLuint g_outputFramebuffer = 0;
@@ -99,6 +118,58 @@ static const unsigned int kProgramValidationInterval = 240;
 static bool g_initialized = false;
 static EGLContext g_initializedContext = EGL_NO_CONTEXT;
 static char g_lastError[256] = "FSR compute pipeline not initialized";
+
+static void AbandonConstantsBufferRingNames()
+{
+    memset(g_constantsBuffers, 0, sizeof(g_constantsBuffers));
+    memset(g_constantsBufferFences, 0, sizeof(g_constantsBufferFences));
+    memset(g_constantsBufferSlotPoisoned, 0, sizeof(g_constantsBufferSlotPoisoned));
+    g_constantsBufferNextSlot = 0;
+}
+
+static bool AcquireConstantsBufferSlot(unsigned int* slot)
+{
+    if (!slot || !p_glClientWaitSync || !p_glDeleteSync)
+        return false;
+
+    for (unsigned int offset = 0; offset < kConstantsBufferRingSize; ++offset)
+    {
+        const unsigned int index = (g_constantsBufferNextSlot + offset) % kConstantsBufferRingSize;
+        if (g_constantsBufferSlotPoisoned[index])
+            continue;
+
+        GLsync fence = g_constantsBufferFences[index];
+        if (fence)
+        {
+            const GLenum waitResult = p_glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+            if (waitResult == GL_ALREADY_SIGNALED || waitResult == GL_CONDITION_SATISFIED)
+            {
+                p_glDeleteSync(fence);
+                g_constantsBufferFences[index] = NULL;
+            }
+            else if (waitResult == GL_TIMEOUT_EXPIRED)
+                continue;
+            else
+            {
+                p_glDeleteSync(fence);
+                g_constantsBufferFences[index] = NULL;
+                g_constantsBufferSlotPoisoned[index] = true;
+                __sync_fetch_and_add(&g_constantsBufferWaitFailures, 1u);
+                logger->Error("[FSR] UBO ring slot %u quarantined: glClientWaitSync failed (0x%X)",
+                    index, (unsigned int)waitResult);
+                continue;
+            }
+        }
+        *slot = index;
+        g_constantsBufferNextSlot = (index + 1u) % kConstantsBufferRingSize;
+        __atomic_store_n(&g_constantsBufferLastSlot, index, __ATOMIC_RELAXED);
+        return true;
+    }
+
+    __sync_fetch_and_add(&g_constantsBufferBusySkips, 1u);
+    SetError("All FSR uniform-buffer ring slots are busy or quarantined; frame skipped safely");
+    return false;
+}
 
 static void SetError(const char* message)
 {
@@ -160,6 +231,12 @@ static void AppendFsrCpuSubmissionTiming(uint64_t frames,
     fprintf(file, "Uniform buffer operations ms/frame: bind=%.3f data-upload=%.3f bind-base=%.3f error-check=%.3f\n",
         (double)uniformBindNs / divisor, (double)uniformDataNs / divisor,
         (double)uniformBaseNs / divisor, (double)uniformCheckNs / divisor);
+    fprintf(file, "Uniform buffer ring: slots=%u last-slot=%u busy-skips=%u wait-failures=%u fence-failures=%u\n",
+        kConstantsBufferRingSize,
+        __atomic_load_n(&g_constantsBufferLastSlot, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_constantsBufferBusySkips, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_constantsBufferWaitFailures, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_constantsBufferFenceFailures, __ATOMIC_RELAXED));
     fprintf(file, "Note: CPU-side submission time only; this is not GPU execution time.\n");
     fflush(file);
     fclose(file);
@@ -284,7 +361,8 @@ bool FSR_Initialize()
         // rebuild the pipeline in the context that will process the frame.
         logger->Info("[FSR] EGL context changed (%p -> %p); abandoning old context objects",
             (void*)g_initializedContext, (void*)initContext);
-        g_easuProgram = g_rcasProgram = g_constantsBuffer = 0;
+        g_easuProgram = g_rcasProgram = 0;
+        AbandonConstantsBufferRingNames();
         g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
         g_outputWidth = g_outputHeight = 0;
         g_maxTextureSize = 0;
@@ -336,13 +414,29 @@ bool FSR_Initialize()
         return false;
     }
 
-    glGenBuffers(1, &g_constantsBuffer);
-    if (!g_constantsBuffer)
+    GLint previousUniformBuffer = 0;
+    glGetIntegerv(GL_UNIFORM_BUFFER_BINDING, &previousUniformBuffer);
+    glGenBuffers(kConstantsBufferRingSize, g_constantsBuffers);
+    bool ringAllocated = true;
+    for (unsigned int i = 0; i < kConstantsBufferRingSize; ++i)
     {
-        SetError("Could not allocate FSR uniform buffer");
+        if (!g_constantsBuffers[i]) { ringAllocated = false; break; }
+        glBindBuffer(GL_UNIFORM_BUFFER, g_constantsBuffers[i]);
+        glBufferData(GL_UNIFORM_BUFFER, sizeof(FSRConstants), NULL, GL_STREAM_DRAW);
+        GLint allocatedSize = 0;
+        glGetBufferParameteriv(GL_UNIFORM_BUFFER, GL_BUFFER_SIZE, &allocatedSize);
+        if (allocatedSize != (GLint)sizeof(FSRConstants)) { ringAllocated = false; break; }
+    }
+    glBindBuffer(GL_UNIFORM_BUFFER, (GLuint)previousUniformBuffer);
+    if (!ringAllocated)
+    {
+        SetError("Could not allocate all fixed-size FSR uniform-buffer ring slots");
         FSR_Shutdown();
         return false;
     }
+    memset(g_constantsBufferFences, 0, sizeof(g_constantsBufferFences));
+    memset(g_constantsBufferSlotPoisoned, 0, sizeof(g_constantsBufferSlotPoisoned));
+    g_constantsBufferNextSlot = 0;
 
     g_initializedContext = initContext;
     g_initialized = true;
@@ -504,12 +598,21 @@ void FSR_Shutdown()
     if (g_intermediateTexture) glDeleteTextures(1, &g_intermediateTexture);
     if (g_outputTexture) glDeleteTextures(1, &g_outputTexture);
     if (g_outputFramebuffer) glDeleteFramebuffers(1, &g_outputFramebuffer);
-    if (g_constantsBuffer) glDeleteBuffers(1, &g_constantsBuffer);
+    for (unsigned int i = 0; i < kConstantsBufferRingSize; ++i) {
+        if (g_constantsBufferFences[i] && p_glDeleteSync)
+            p_glDeleteSync(g_constantsBufferFences[i]);
+        g_constantsBufferFences[i] = NULL;
+        if (g_constantsBuffers[i]) glDeleteBuffers(1, &g_constantsBuffers[i]);
+        g_constantsBuffers[i] = 0;
+        g_constantsBufferSlotPoisoned[i] = false;
+    }
+    g_constantsBufferNextSlot = 0;
     if (g_easuProgram) glDeleteProgram(g_easuProgram);
     if (g_rcasProgram) glDeleteProgram(g_rcasProgram);
 
     g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
-    g_constantsBuffer = g_easuProgram = g_rcasProgram = 0;
+    g_easuProgram = g_rcasProgram = 0;
+    AbandonConstantsBufferRingNames();
     g_outputWidth = g_outputHeight = 0;
     g_maxTextureSize = 0;
     g_programValidationCountdown = 0;
@@ -522,7 +625,8 @@ void FSR_AbandonContext(EGLContext context)
     if (context == EGL_NO_CONTEXT || context != g_initializedContext) return;
     logger->Info("[FSR] Abandoning GL objects for destroyed EGL context %p", (void*)context);
     g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
-    g_constantsBuffer = g_easuProgram = g_rcasProgram = 0;
+    g_easuProgram = g_rcasProgram = 0;
+    AbandonConstantsBufferRingNames();
     g_outputWidth = g_outputHeight = 0;
     g_initialized = false;
     g_initializedContext = EGL_NO_CONTEXT;
@@ -654,7 +758,8 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
 
         // Do not delete names that may belong to a stale/replaced GL context.
         // The driver owns their lifetime; clear only our cached identifiers.
-        g_easuProgram = g_rcasProgram = g_constantsBuffer = 0;
+        g_easuProgram = g_rcasProgram = 0;
+        AbandonConstantsBufferRingNames();
         g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
         g_outputWidth = g_outputHeight = 0;
         g_initialized = false;
@@ -681,6 +786,14 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     }
     if (destinationFramebuffer == g_outputFramebuffer) {
         SetError("Destination framebuffer aliases the FSR output framebuffer");
+        return false;
+    }
+
+    unsigned int constantsBufferSlot = 0;
+    if (!AcquireConstantsBufferSlot(&constantsBufferSlot)) return false;
+    const GLuint constantsBuffer = g_constantsBuffers[constantsBufferSlot];
+    if (!constantsBuffer) {
+        SetError("Selected FSR uniform-buffer ring slot has no GL buffer object");
         return false;
     }
 
@@ -766,15 +879,15 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     const uint64_t uniformSetupStartNs = FSR_MonotonicNs();
 
     uint64_t uniformOperationStartNs = FSR_MonotonicNs();
-    glBindBuffer(GL_UNIFORM_BUFFER, g_constantsBuffer);
+    glBindBuffer(GL_UNIFORM_BUFFER, constantsBuffer);
     uniformBindNs = FSR_MonotonicNs() - uniformOperationStartNs;
 
     uniformOperationStartNs = FSR_MonotonicNs();
-    glBufferData(GL_UNIFORM_BUFFER, sizeof(constants), &constants, GL_STREAM_DRAW);
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(constants), &constants);
     uniformDataNs = FSR_MonotonicNs() - uniformOperationStartNs;
 
     uniformOperationStartNs = FSR_MonotonicNs();
-    glBindBufferBase(GL_UNIFORM_BUFFER, 0, g_constantsBuffer);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, constantsBuffer);
     uniformBaseNs = FSR_MonotonicNs() - uniformOperationStartNs;
 
     uniformOperationStartNs = FSR_MonotonicNs();
@@ -814,6 +927,14 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
                         GL_TEXTURE_FETCH_BARRIER_BIT);
         CheckPipelineStage("RCAS dispatch and barrier");
         rcasSubmitNs = FSR_MonotonicNs() - rcasStartNs;
+    }
+
+    GLsync constantsFence = p_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (constantsFence) g_constantsBufferFences[constantsBufferSlot] = constantsFence;
+    else {
+        __sync_fetch_and_add(&g_constantsBufferFenceFailures, 1u);
+        glFinish();
+        logger->Error("[FSR] glFenceSync failed; one-time glFinish safety recovery used");
     }
 
     // Present the upscaled result into the caller-selected framebuffer.
