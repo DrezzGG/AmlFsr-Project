@@ -3,6 +3,7 @@
 #include <EGL/egl.h>
 
 bool FSR_Initialize();
+bool FSR_ResumeAfterEglSurfaceChange(EGLContext context);
 void FSR_Shutdown();
 void FSR_AbandonContext(EGLContext context);
 bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,

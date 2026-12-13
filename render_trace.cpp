@@ -303,12 +303,14 @@ static volatile unsigned int g_sceneResumeNativeSurfaceTransitions = 0;
 static volatile unsigned int g_sceneResumeNativePresentSkips = 0;
 static volatile unsigned int g_sceneResumeNativePresentReleases = 0;
 static volatile unsigned int g_sceneResumePresentGapRecoveries = 0;
-// Once a real pause/resume boundary is detected, keep the remainder of this
-// game session on GTA's native renderer. This avoids re-entering a suspect
-// private scene target repeatedly after resume.
-static volatile int g_sceneResumeNativeOnly = 0;
-static volatile int g_sceneResumeNativeOnlyReason = 0;
-static volatile unsigned int g_sceneResumeNativeOnlySkips = 0;
+// Resume recovery is temporary: three complete native presents are followed
+// by current-context resource validation/rebuild before FSR redirection resumes.
+static thread_local EGLContext g_sceneResumeRecoveryContext = EGL_NO_CONTEXT;
+static volatile unsigned int g_sceneResumeRecoveryAttempts = 0;
+static volatile unsigned int g_sceneResumeRecoverySuccesses = 0;
+static volatile unsigned int g_sceneResumeRecoveryFailures = 0;
+static volatile unsigned int g_sceneTargetRevalidationFailures = 0;
+static volatile unsigned int g_sceneTargetRebuilds = 0;
 // Counts default-target rebinds kept inside the same redirected frame.
 static volatile unsigned int g_sceneRedirectBackbufferRebinds = 0;
 static GLuint g_sceneTargetFbo = 0;
@@ -488,6 +490,67 @@ static const char* SceneRedirectRejectName(int reason)
     }
 }
 
+static bool IsSceneRedirectTargetValid(EGLContext context,
+    int lowWidth, int lowHeight)
+{
+    if (context == EGL_NO_CONTEXT || eglGetCurrentContext() != context ||
+        !g_sceneTargetFbo || !g_sceneTargetTexture || !g_sceneTargetDepthStencil ||
+        glIsFramebuffer(g_sceneTargetFbo) != GL_TRUE ||
+        glIsTexture(g_sceneTargetTexture) != GL_TRUE ||
+        glIsRenderbuffer(g_sceneTargetDepthStencil) != GL_TRUE)
+        return false;
+
+    GLint oldActive = GL_TEXTURE0, oldTexture = 0, oldRenderbuffer = 0;
+    GLint oldRead = 0, oldDraw = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &oldActive);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDraw);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &oldRenderbuffer);
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
+    glBindTexture(GL_TEXTURE_2D, g_sceneTargetTexture);
+    GLint textureWidth = 0, textureHeight = 0, textureFormat = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &textureWidth);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &textureHeight);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &textureFormat);
+
+    glBindRenderbuffer(GL_RENDERBUFFER, g_sceneTargetDepthStencil);
+    GLint depthWidth = 0, depthHeight = 0, depthFormat = 0;
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &depthWidth);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &depthHeight);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FORMAT, &depthFormat);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, g_sceneTargetFbo);
+    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    GLint colorType = GL_NONE, colorName = 0;
+    GLint depthType = GL_NONE, depthName = 0;
+    if (status == GL_FRAMEBUFFER_COMPLETE) {
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &colorType);
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &colorName);
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,
+            GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &depthType);
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,
+            GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &depthName);
+    }
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldRead);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDraw);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)oldRenderbuffer);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
+    glActiveTexture((GLenum)oldActive);
+
+    return status == GL_FRAMEBUFFER_COMPLETE &&
+        colorType == GL_TEXTURE && colorName == (GLint)g_sceneTargetTexture &&
+        depthType == GL_RENDERBUFFER && depthName == (GLint)g_sceneTargetDepthStencil &&
+        textureWidth == lowWidth && textureHeight == lowHeight &&
+        textureFormat == GL_RGBA8 &&
+        depthWidth == lowWidth && depthHeight == lowHeight &&
+        depthFormat == GL_DEPTH_COMPONENT24;
+}
+
 static bool EnsureSceneRedirectTarget(EGLContext context, int width, int height,
     int lowWidth, int lowHeight)
 {
@@ -499,10 +562,15 @@ static bool EnsureSceneRedirectTarget(EGLContext context, int width, int height,
         g_sceneTargetLowWidth = g_sceneTargetLowHeight = 0;
         g_sceneTargetContext = context;
     }
-    if (g_sceneTargetFbo && g_sceneTargetTexture && g_sceneTargetDepthStencil &&
-        g_sceneTargetWidth == width && g_sceneTargetHeight == height &&
-        g_sceneTargetLowWidth == lowWidth && g_sceneTargetLowHeight == lowHeight)
+    if (g_sceneTargetWidth == width && g_sceneTargetHeight == height &&
+        g_sceneTargetLowWidth == lowWidth && g_sceneTargetLowHeight == lowHeight &&
+        IsSceneRedirectTargetValid(context, lowWidth, lowHeight))
         return true;
+
+    if (g_sceneTargetFbo || g_sceneTargetTexture || g_sceneTargetDepthStencil) {
+        __sync_fetch_and_add(&g_sceneTargetRevalidationFailures, 1u);
+        logger->Error("[AML FSR] Cached private scene target failed live GL object/attachment validation; rebuilding it");
+    }
 
     GLint oldActive = GL_TEXTURE0, oldTexture = 0, oldRenderbuffer = 0;
     GLint oldRead = 0, oldDraw = 0;
@@ -565,9 +633,63 @@ static bool EnsureSceneRedirectTarget(EGLContext context, int width, int height,
     g_sceneTargetHeight = height;
     g_sceneTargetLowWidth = lowWidth;
     g_sceneTargetLowHeight = lowHeight;
-    logger->Info("[AML FSR] Scene target ready: %dx%d -> %dx%d (RGBA8 + DEPTH_COMPONENT24)",
-        width, height, lowWidth, lowHeight);
+    __sync_fetch_and_add(&g_sceneTargetRebuilds, 1u);
+    logger->Info("[AML FSR] Scene target ready and framebuffer-complete: %dx%d -> %dx%d (FBO=%u color=%u depth=%u)",
+        width, height, lowWidth, lowHeight,
+        (unsigned int)g_sceneTargetFbo, (unsigned int)g_sceneTargetTexture,
+        (unsigned int)g_sceneTargetDepthStencil);
     return true;
+}
+
+static bool RefreshSceneRedirectResourcesAfterResume(EGLContext context)
+{
+    if (context == EGL_NO_CONTEXT || eglGetCurrentContext() != context ||
+        g_sceneFrame.active || g_sceneRedirectActive)
+        return false;
+
+    GLint currentRead = -1, currentDraw = -1;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &currentRead);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &currentDraw);
+    if (g_sceneTargetFbo &&
+        (currentRead == (GLint)g_sceneTargetFbo ||
+         currentDraw == (GLint)g_sceneTargetFbo)) {
+        logger->Error("[AML FSR] Resume target refresh deferred: private FBO is still bound (read=%d draw=%d)",
+            currentRead, currentDraw);
+        return false;
+    }
+
+    const bool previousInternalState = g_sceneInternalGl;
+    g_sceneInternalGl = true;
+    if (g_sceneTargetFbo && glIsFramebuffer(g_sceneTargetFbo) == GL_TRUE)
+        glDeleteFramebuffers(1, &g_sceneTargetFbo);
+    if (g_sceneTargetTexture && glIsTexture(g_sceneTargetTexture) == GL_TRUE)
+        glDeleteTextures(1, &g_sceneTargetTexture);
+    if (g_sceneTargetDepthStencil &&
+        glIsRenderbuffer(g_sceneTargetDepthStencil) == GL_TRUE)
+        glDeleteRenderbuffers(1, &g_sceneTargetDepthStencil);
+
+    g_sceneTargetFbo = g_sceneTargetTexture = g_sceneTargetDepthStencil = 0;
+    g_sceneTargetWidth = g_sceneTargetHeight = 0;
+    g_sceneTargetLowWidth = g_sceneTargetLowHeight = 0;
+    g_sceneTargetContext = context;
+
+    const bool fsrReady = FSR_ResumeAfterEglSurfaceChange(context);
+    g_sceneInternalGl = previousInternalState;
+
+    char path[1200] = {};
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
+        FILE* file = fopen(path, "a");
+        if (file) {
+            fprintf(file, "\n[FSR EGL Resume Resource Recovery]\n");
+            fprintf(file, "Context=%p current=%p\n",
+                (void*)context, (void*)eglGetCurrentContext());
+            fprintf(file, "Private scene FBO/texture/depth target: invalidated for fresh allocation\n");
+            fprintf(file, "FSR compute pipeline refresh: %s\n", fsrReady ? "SUCCESS" : "FAILED");
+            fflush(file);
+            fclose(file);
+        }
+    }
+    return fsrReady;
 }
 
 static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
@@ -575,10 +697,6 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
 {
     if (!kEnableSceneRedirectForDiagnosticBuild) return false;
     __sync_fetch_and_add(&g_sceneRedirectAttempts, 1u);
-    if (__atomic_load_n(&g_sceneResumeNativeOnly, __ATOMIC_ACQUIRE) != 0) {
-        __sync_fetch_and_add(&g_sceneResumeNativeOnlySkips, 1u);
-        return false;
-    }
     if (bindTarget != GL_FRAMEBUFFER && bindTarget != GL_DRAW_FRAMEBUFFER) {
         RecordSceneRedirectRejection(kSceneRejectFramebufferState);
         return false;
@@ -1066,11 +1184,22 @@ void SceneResolutionRedirectOnSuccessfulPresent()
         if (g_sceneResumeNativePresentsRemaining > 0)
             --g_sceneResumeNativePresentsRemaining;
         if (g_sceneResumeNativePresentsRemaining == 0) {
-            g_sceneResumeNativePresentPending = false;
-            __sync_fetch_and_add(&g_sceneResumeNativePresentReleases, 1u);
-            if (logger)
-                logger->Info("[AML FSR] EGL resume recovery: %u successful native presents completed; FSR redirect may resume on the next frame",
-                    kSceneResumeNativePresentWarmupFrames);
+            __sync_fetch_and_add(&g_sceneResumeRecoveryAttempts, 1u);
+            const EGLContext recoveryContext = eglGetCurrentContext();
+            if (recoveryContext == g_sceneResumeRecoveryContext &&
+                RefreshSceneRedirectResourcesAfterResume(recoveryContext)) {
+                g_sceneResumeNativePresentPending = false;
+                g_sceneResumeRecoveryContext = EGL_NO_CONTEXT;
+                __sync_fetch_and_add(&g_sceneResumeNativePresentReleases, 1u);
+                __sync_fetch_and_add(&g_sceneResumeRecoverySuccesses, 1u);
+                if (logger)
+                    logger->Info("[AML FSR] EGL resume recovery complete: private scene target rebuilt on demand and FSR pipeline refreshed; redirect may resume");
+            } else {
+                g_sceneResumeNativePresentsRemaining = 1;
+                __sync_fetch_and_add(&g_sceneResumeRecoveryFailures, 1u);
+                if (logger)
+                    logger->Error("[AML FSR] EGL resume recovery deferred: waiting for a safe current-context FBO/FSR refresh; native frame retained");
+            }
         }
     }
     // RenderWare keeps its native scene FBO bound across many presents and
@@ -1245,14 +1374,10 @@ void SceneResolutionRedirectOnEglSurfaceTransition(
     g_sceneResumeNativePresentPending = true;
     g_sceneResumeNativePresentsRemaining = kSceneResumeNativePresentWarmupFrames;
     __sync_fetch_and_add(&g_sceneResumeNativeSurfaceTransitions, 1u);
-    // The first MakeCurrent after plugin startup has no previous draw surface.
-    // Only quarantine FSR after an actual previously-bound surface is replaced.
-    if (previousSurface != EGL_NO_SURFACE) {
-        __atomic_store_n(&g_sceneResumeNativeOnlyReason, 1, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_sceneResumeNativeOnly, 1, __ATOMIC_RELEASE);
-        if (logger)
-            logger->Info("[AML FSR] RESUME QUARANTINE: EGL surface changed; native rendering will remain active until the game restarts");
-    }
+    g_sceneResumeRecoveryContext = context;
+    if (logger)
+        logger->Info("[AML FSR] EGL resume recovery armed: preserve native rendering for %u successful presents, then validate/rebuild private FBO and refresh FSR",
+            kSceneResumeNativePresentWarmupFrames);
     if (logger)
         logger->Info("[AML FSR] EGL surface recovery armed: require %u successful native presents (old=%p new=%p)",
             kSceneResumeNativePresentWarmupFrames,
@@ -1286,11 +1411,10 @@ void SceneResolutionRedirectOnPresentationGap(
     g_sceneResumeNativePresentPending = true;
     g_sceneResumeNativePresentsRemaining = kSceneResumeNativePresentWarmupFrames;
     __sync_fetch_and_add(&g_sceneResumePresentGapRecoveries, 1u);
-    __atomic_store_n(&g_sceneResumeNativeOnlyReason, 2, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_sceneResumeNativeOnly, 1, __ATOMIC_RELEASE);
+    g_sceneResumeRecoveryContext = context;
 
     if (logger)
-        logger->Info("[AML FSR] RESUME QUARANTINE: presentation gap=%llu ms; native rendering will remain active until the game restarts",
+        logger->Info("[AML FSR] EGL presentation-gap recovery armed: gap=%llu ms; private target and FSR transient resources will be refreshed after native warm-up",
             gapMs);
 }
 
@@ -1298,10 +1422,9 @@ void SceneResolutionRedirectOnEglContextLost(EGLContext context)
 {
     if (context == EGL_NO_CONTEXT)
         return;
-    __atomic_store_n(&g_sceneResumeNativeOnlyReason, 3, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_sceneResumeNativeOnly, 1, __ATOMIC_RELEASE);
+    g_sceneResumeRecoveryContext = EGL_NO_CONTEXT;
     if (logger)
-        logger->Info("[AML FSR] RESUME QUARANTINE: EGL context lost; native rendering will remain active until the game restarts");
+        logger->Info("[AML FSR] EGL context lost: old context-owned names are abandoned; FSR will initialize against the next current context");
     ResetSceneRedirectLifecycleState(
         context, true, EGL_NO_SURFACE, "EGL_CONTEXT_LOST_OR_DESTROYED");
 }
@@ -3909,7 +4032,7 @@ static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
 static void TryRearmSceneResolutionRedirectForNextFrame()
 {
     if (!kEnableSceneRedirectForDiagnosticBuild ||
-        __atomic_load_n(&g_sceneResumeNativeOnly, __ATOMIC_ACQUIRE) != 0 ||
+        g_sceneResumeNativePresentPending ||
         g_sceneRedirectActive || g_sceneRedirectConsumedForPresent)
         return;
 
@@ -4250,10 +4373,14 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneResumeNativePresentReleases, __ATOMIC_RELAXED),
         g_sceneResumeNativePresentPending ? "YES" : "NO",
         g_sceneResumeNativePresentsRemaining);
-    fprintf(f,"EGL resume native-only quarantine: active=%s reason=%d redirect attempts bypassed=%u\n",
-        __atomic_load_n(&g_sceneResumeNativeOnly, __ATOMIC_ACQUIRE) ? "YES" : "NO",
-        __atomic_load_n(&g_sceneResumeNativeOnlyReason, __ATOMIC_RELAXED),
-        __atomic_load_n(&g_sceneResumeNativeOnlySkips, __ATOMIC_RELAXED));
+    fprintf(f,"EGL resume resource recovery: attempts=%u successes=%u deferred/failures=%u context=%p\n",
+        __atomic_load_n(&g_sceneResumeRecoveryAttempts, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneResumeRecoverySuccesses, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneResumeRecoveryFailures, __ATOMIC_RELAXED),
+        (void*)g_sceneResumeRecoveryContext);
+    fprintf(f,"Private scene target live validation: failures=%u successful rebuilds=%u\n",
+        __atomic_load_n(&g_sceneTargetRevalidationFailures, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneTargetRebuilds, __ATOMIC_RELAXED));
     fprintf(f,"Default-target rebinds kept inside active frame=%u (FSR closes only at successful present boundary)\n",
         __atomic_load_n(&g_sceneRedirectBackbufferRebinds, __ATOMIC_RELAXED));
     fprintf(f,"Rejected: draw=false=%u FSR-disabled=%u already-active=%u no-context=%u no-surface=%u surface-query=%u framebuffer-state=%u invalid-scale=%u FSR-init=%u target-allocation=%u\n",

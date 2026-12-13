@@ -352,8 +352,32 @@ static GLuint CreateStorageTexture(int width, int height)
 static bool EnsureOutputTargets(int width, int height)
 {
     if (g_outputWidth == width && g_outputHeight == height &&
-        g_intermediateTexture && g_outputTexture && g_outputFramebuffer)
-        return true;
+        g_intermediateTexture && g_outputTexture && g_outputFramebuffer &&
+        glIsTexture(g_intermediateTexture) == GL_TRUE &&
+        glIsTexture(g_outputTexture) == GL_TRUE &&
+        glIsFramebuffer(g_outputFramebuffer) == GL_TRUE)
+    {
+        GLint oldRead = 0, oldDraw = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDraw);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_outputFramebuffer);
+        const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        GLint attachmentType = GL_NONE, attachmentName = 0;
+        if (status == GL_FRAMEBUFFER_COMPLETE) {
+            glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+                &attachmentType);
+            glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+                &attachmentName);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldRead);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDraw);
+        if (status == GL_FRAMEBUFFER_COMPLETE &&
+            attachmentType == GL_TEXTURE &&
+            attachmentName == (GLint)g_outputTexture)
+            return true;
+    }
 
     GLint oldActive = 0, oldTexture = 0, oldRead = 0, oldDraw = 0;
     glGetIntegerv(GL_ACTIVE_TEXTURE, &oldActive);
@@ -638,6 +662,85 @@ bool FSR_RunSelfTest()
     logger->Info("[FSR] GPU self-test PASSED: synthetic %dx%d -> %dx%d through EASU + RCAS; R=[%.3f,%.3f] G=[%.3f,%.3f]",
                  inW, inH, outW, outH, minR, maxR, minG, maxG);
     snprintf(g_lastError, sizeof(g_lastError), "GPU self-test passed: EASU + RCAS executed and readback verified");
+    return true;
+}
+
+bool FSR_ResumeAfterEglSurfaceChange(EGLContext context)
+{
+    if (context == EGL_NO_CONTEXT || eglGetCurrentContext() != context) {
+        SetError("FSR resume refresh requires its owning EGL context to be current");
+        return false;
+    }
+
+    // FSR may not have been initialized yet during the first EGL binding.
+    // The first eligible scene will initialize it through the normal path.
+    if (!g_initialized)
+        return true;
+
+    // A genuinely new EGL context is handled by the existing context-aware
+    // initializer. Never delete names owned by the previous context here.
+    if (g_initializedContext != context)
+        return FSR_Initialize();
+
+    if (!LoadFsrGlesEntryPoints())
+        return false;
+
+    const bool programsValid =
+        g_easuProgram && g_rcasProgram &&
+        glIsProgram(g_easuProgram) == GL_TRUE &&
+        glIsProgram(g_rcasProgram) == GL_TRUE;
+    bool buffersValid = true;
+    for (unsigned int i = 0; i < kConstantsBufferRingSize; ++i) {
+        if (!g_constantsBuffers[i] ||
+            glIsBuffer(g_constantsBuffers[i]) != GL_TRUE) {
+            buffersValid = false;
+            break;
+        }
+    }
+
+    if (!programsValid || !buffersValid) {
+        logger->Error("[FSR] Resume validation failed (programs=%s UBO ring=%s); rebuilding the current-context pipeline",
+            programsValid ? "VALID" : "INVALID",
+            buffersValid ? "VALID" : "INVALID");
+        FSR_Shutdown();
+        return FSR_Initialize();
+    }
+
+    // The native warm-up presents have already let the resumed context settle.
+    // Finish pre-pause submissions before resetting the asynchronous UBO ring.
+    (void)DrainGlErrorsBounded();
+    glFinish();
+    const GLenum finishError = glGetError();
+    if (finishError != GL_NO_ERROR) {
+        char message[160] = {};
+        snprintf(message, sizeof(message),
+            "Resume glFinish failed with GL error 0x%X; keeping native rendering",
+            (unsigned int)finishError);
+        SetError(message);
+        return false;
+    }
+
+    for (unsigned int i = 0; i < kConstantsBufferRingSize; ++i) {
+        if (g_constantsBufferFences[i] && p_glDeleteSync)
+            p_glDeleteSync(g_constantsBufferFences[i]);
+        g_constantsBufferFences[i] = NULL;
+        g_constantsBufferSlotPoisoned[i] = false;
+    }
+    g_constantsBufferNextSlot = 0;
+
+    // The output FBO is pipeline-owned and is recreated lazily on the next
+    // FSR_Process call. This avoids carrying stale attachment state across resume.
+    if (g_outputFramebuffer && glIsFramebuffer(g_outputFramebuffer) == GL_TRUE)
+        glDeleteFramebuffers(1, &g_outputFramebuffer);
+    if (g_intermediateTexture && glIsTexture(g_intermediateTexture) == GL_TRUE)
+        glDeleteTextures(1, &g_intermediateTexture);
+    if (g_outputTexture && glIsTexture(g_outputTexture) == GL_TRUE)
+        glDeleteTextures(1, &g_outputTexture);
+    g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
+    g_outputWidth = g_outputHeight = 0;
+    g_programValidationCountdown = 0;
+
+    logger->Info("[FSR] EGL resume refresh complete: compute programs retained, UBO fences reset, output targets scheduled for recreation");
     return true;
 }
 
