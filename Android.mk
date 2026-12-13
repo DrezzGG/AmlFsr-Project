@@ -7,6 +7,7 @@ LOCAL_MODULE := SaFsr32
 LOCAL_SRC_FILES := \
     main.cpp \
     renderer_config.cpp \
+    gsr_config.cpp \
     egl_hook.cpp \
     render_trace.cpp \
     fsr_engine.cpp \
