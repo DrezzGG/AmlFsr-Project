@@ -32,6 +32,9 @@ typedef void (GL_APIENTRYP PFN_DREZZ_BLITFRAMEBUFFER)(GLint, GLint, GLint, GLint
 typedef GLsync (GL_APIENTRYP PFN_DREZZ_FENCESYNC)(GLenum, GLbitfield);
 typedef GLenum (GL_APIENTRYP PFN_DREZZ_CLIENTWAITSYNC)(GLsync, GLbitfield, GLuint64);
 typedef void (GL_APIENTRYP PFN_DREZZ_DELETESYNC)(GLsync);
+typedef void (GL_APIENTRYP PFN_DREZZ_GENSAMPLERS)(GLsizei, GLuint*);
+typedef void (GL_APIENTRYP PFN_DREZZ_SAMPLERPARAMETERI)(GLuint, GLenum, GLint);
+typedef void (GL_APIENTRYP PFN_DREZZ_DELETESAMPLERS)(GLsizei, const GLuint*);
 
 static PFN_DREZZ_TEXSTORAGE2D p_glTexStorage2D = NULL;
 static PFN_DREZZ_GETINTEGERI_V p_glGetIntegeri_v = NULL;
@@ -44,6 +47,9 @@ static PFN_DREZZ_BLITFRAMEBUFFER p_glBlitFramebuffer = NULL;
 static PFN_DREZZ_FENCESYNC p_glFenceSync = NULL;
 static PFN_DREZZ_CLIENTWAITSYNC p_glClientWaitSync = NULL;
 static PFN_DREZZ_DELETESYNC p_glDeleteSync = NULL;
+static PFN_DREZZ_GENSAMPLERS p_glGenSamplers = NULL;
+static PFN_DREZZ_SAMPLERPARAMETERI p_glSamplerParameteri = NULL;
+static PFN_DREZZ_DELETESAMPLERS p_glDeleteSamplers = NULL;
 
 #define glTexStorage2D p_glTexStorage2D
 #define glGetIntegeri_v p_glGetIntegeri_v
@@ -56,6 +62,15 @@ static PFN_DREZZ_DELETESYNC p_glDeleteSync = NULL;
 
 static bool LoadFsrGlesEntryPoints()
 {
+    // Sampler objects are optional: keep the legacy texture-parameter path as
+    // a fallback, but resolve these GLES 3.0 functions when the driver exposes them.
+    if (!p_glGenSamplers)
+        p_glGenSamplers = (PFN_DREZZ_GENSAMPLERS)eglGetProcAddress("glGenSamplers");
+    if (!p_glSamplerParameteri)
+        p_glSamplerParameteri = (PFN_DREZZ_SAMPLERPARAMETERI)eglGetProcAddress("glSamplerParameteri");
+    if (!p_glDeleteSamplers)
+        p_glDeleteSamplers = (PFN_DREZZ_DELETESAMPLERS)eglGetProcAddress("glDeleteSamplers");
+
     if (p_glTexStorage2D && p_glGetIntegeri_v && p_glBindSampler &&
         p_glBindBufferBase && p_glBindImageTexture && p_glDispatchCompute &&
         p_glMemoryBarrier && p_glBlitFramebuffer && p_glFenceSync &&
@@ -98,6 +113,7 @@ struct FSRConstants
 
 static GLuint g_easuProgram = 0;
 static GLuint g_rcasProgram = 0;
+static GLuint g_inputSampler = 0;
 static const unsigned int kConstantsBufferRingSize = 4;
 static GLuint g_constantsBuffers[kConstantsBufferRingSize] = {};
 static GLsync g_constantsBufferFences[kConstantsBufferRingSize] = {};
@@ -177,6 +193,28 @@ static void SetError(const char* message)
     logger->Error("[FSR] %s", g_lastError);
 }
 
+static void EnsureInputSampler()
+{
+    if (g_inputSampler || !p_glGenSamplers || !p_glSamplerParameteri ||
+        !p_glDeleteSamplers || !p_glBindSampler)
+        return;
+
+    GLuint sampler = 0;
+    p_glGenSamplers(1, &sampler);
+    if (!sampler)
+    {
+        logger->Info("[FSR] Dedicated sampler unavailable; retaining legacy texture-parameter path");
+        return;
+    }
+
+    p_glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    p_glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    p_glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    p_glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    g_inputSampler = sampler;
+    logger->Info("[FSR] Dedicated linear/clamp input sampler created (source texture parameters remain untouched)");
+}
+
 const char* FSR_GetLastError() { return g_lastError; }
 
 static uint64_t FSR_MonotonicNs()
@@ -237,6 +275,8 @@ static void AppendFsrCpuSubmissionTiming(uint64_t frames,
         __atomic_load_n(&g_constantsBufferBusySkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_constantsBufferWaitFailures, __ATOMIC_RELAXED),
         __atomic_load_n(&g_constantsBufferFenceFailures, __ATOMIC_RELAXED));
+    fprintf(file, "Input sampler: %s\n",
+        g_inputSampler ? "dedicated linear/clamp sampler object" : "legacy texture-parameter fallback");
     fprintf(file, "Note: CPU-side submission time only; this is not GPU execution time.\n");
     fflush(file);
     fclose(file);
@@ -352,7 +392,10 @@ bool FSR_Initialize()
 {
     const EGLContext initContext = eglGetCurrentContext();
     if (initContext == EGL_NO_CONTEXT) { SetError("FSR_Initialize called without a current EGL context"); return false; }
-    if (g_initialized && g_initializedContext == initContext) return true;
+    if (g_initialized && g_initializedContext == initContext) {
+        EnsureInputSampler();
+        return true;
+    }
     if (g_initialized && g_initializedContext != initContext)
     {
         // GL object names belong to their creating context. Do not delete them
@@ -362,6 +405,7 @@ bool FSR_Initialize()
         logger->Info("[FSR] EGL context changed (%p -> %p); abandoning old context objects",
             (void*)g_initializedContext, (void*)initContext);
         g_easuProgram = g_rcasProgram = 0;
+        g_inputSampler = 0;
         AbandonConstantsBufferRingNames();
         g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
         g_outputWidth = g_outputHeight = 0;
@@ -371,6 +415,7 @@ bool FSR_Initialize()
         g_initializedContext = EGL_NO_CONTEXT;
     }
     if (!LoadFsrGlesEntryPoints()) return false;
+    EnsureInputSampler();
 
     GLint major = 0, minor = 0;
     glGetIntegerv(GL_MAJOR_VERSION, &major);
@@ -609,8 +654,10 @@ void FSR_Shutdown()
     g_constantsBufferNextSlot = 0;
     if (g_easuProgram) glDeleteProgram(g_easuProgram);
     if (g_rcasProgram) glDeleteProgram(g_rcasProgram);
+    if (g_inputSampler && p_glDeleteSamplers) p_glDeleteSamplers(1, &g_inputSampler);
 
     g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
+    g_inputSampler = 0;
     g_easuProgram = g_rcasProgram = 0;
     AbandonConstantsBufferRingNames();
     g_outputWidth = g_outputHeight = 0;
@@ -626,6 +673,7 @@ void FSR_AbandonContext(EGLContext context)
     logger->Info("[FSR] Abandoning GL objects for destroyed EGL context %p", (void*)context);
     g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
     g_easuProgram = g_rcasProgram = 0;
+    g_inputSampler = 0;
     AbandonConstantsBufferRingNames();
     g_outputWidth = g_outputHeight = 0;
     g_initialized = false;
@@ -759,6 +807,7 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
         // Do not delete names that may belong to a stale/replaced GL context.
         // The driver owns their lifetime; clear only our cached identifiers.
         g_easuProgram = g_rcasProgram = 0;
+        g_inputSampler = 0;
         AbandonConstantsBufferRingNames();
         g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
         g_outputWidth = g_outputHeight = 0;
@@ -863,18 +912,22 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     const uint64_t textureSetupStartNs = FSR_MonotonicNs();
     // The host game may have a sampler object bound to unit 1. Sampler objects
     // override texture parameters, so detach it while FSR samples its inputs.
-    glBindSampler(1, 0);
+    const bool useDedicatedInputSampler = g_inputSampler != 0;
+    glBindSampler(1, useDedicatedInputSampler ? g_inputSampler : 0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
     glBindTexture(GL_TEXTURE_2D, sourceTexture);
-    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &oldMinFilter);
-    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &oldMagFilter);
-    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &oldWrapS);
-    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &oldWrapT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    CheckPipelineStage("source texture parameters");
+    if (!useDedicatedInputSampler) {
+        // Older GLES implementations retain the original per-texture fallback.
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &oldMinFilter);
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &oldMagFilter);
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &oldWrapS);
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &oldWrapT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    CheckPipelineStage(useDedicatedInputSampler ? "bind dedicated input sampler" : "source texture parameters");
     textureSetupNs = FSR_MonotonicNs() - textureSetupStartNs;
     const uint64_t uniformSetupStartNs = FSR_MonotonicNs();
 
@@ -1003,10 +1056,12 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, (GLuint)oldIndexedUbo);
     glBindBuffer(GL_UNIFORM_BUFFER, (GLuint)oldGenericUbo);
     glBindTexture(GL_TEXTURE_2D, sourceTexture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, oldMinFilter);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, oldMagFilter);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, oldWrapS);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, oldWrapT);
+    if (!useDedicatedInputSampler) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, oldMinFilter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, oldMagFilter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, oldWrapS);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, oldWrapT);
+    }
     glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
     glBindSampler(1, (GLuint)oldSamplerUnit1);
     glActiveTexture((GLenum)oldActive);
