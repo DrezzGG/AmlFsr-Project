@@ -430,7 +430,10 @@ static volatile unsigned int g_sceneRedirectRejects[kSceneRejectCount] = {};
 static volatile unsigned int g_sceneRedirectActivated = 0;
 static volatile unsigned int g_sceneRedirectFsrCompleted = 0;
 static volatile unsigned int g_sceneRedirectFsrFailed = 0;
-static volatile unsigned int g_sceneRedirectRenderQueueBoundaryFinalizations = 0;
+static volatile unsigned int g_sceneRedirectRenderQueueTargetSwitches = 0;
+static volatile unsigned int g_sceneRedirectAltSwapFinalizeAttempts = 0;
+static volatile unsigned int g_sceneRedirectAltSwapFinalizeSuccesses = 0;
+static volatile unsigned int g_sceneRedirectAltSwapContextSkips = 0;
 static volatile unsigned int g_sceneRedirectLinearFallback = 0;
 // Per-redirect draw telemetry: distinguish a live scene entering the private
 // FBO from a redirect that only captures a stale/empty target.
@@ -2968,10 +2971,12 @@ SDECL_HOOK(void, RqCommandTargetSelect, char** queueData)
         glGetIntegerv(GL_VIEWPORT, beforeViewport);
     }
 
-    // Finalize the redirected scene on the GL consumer thread when RenderWare
-    // leaves the captured native back target. The producer-side RqRenderTargetSelect
-    // callback can run without an EGL context, and waiting for eglSwapBuffers is
-    // too late: the next compositor target may already sample the old scene texture.
+    // A target switch is not necessarily the end of the native scene:
+    // GTA returns to the same back target after some compositor/UI passes.
+    // Do not consume the frame here. Keep redirect active so any later binds
+    // of the captured scene FBO continue mapping to the private low-res target.
+    // Finalization is moved to EmuSwapAltRenderTarget when that hook runs on
+    // the owning GL context, with eglSwapBuffers as the final safe fallback.
     const uintptr_t previousRenderQueueTarget = g_renderThreadTargetKnown
         ? g_renderThreadCurrentRwTarget : 0;
     const uintptr_t capturedSceneTarget = g_sceneFrame.capturedRwTarget;
@@ -2982,25 +2987,8 @@ SDECL_HOOK(void, RqCommandTargetSelect, char** queueData)
         previousRenderQueueTarget == capturedSceneTarget &&
         (uintptr_t)target != capturedSceneTarget &&
         contextBefore == g_sceneFrame.context;
-    if (leavesCapturedSceneTarget) {
-        const unsigned int completedBefore =
-            __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
-        const unsigned int failedBefore =
-            __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED);
-        EndSceneResolutionRedirect();
-        const unsigned int completedAfter =
-            __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
-        const unsigned int failedAfter =
-            __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED);
-        __sync_fetch_and_add(&g_sceneRedirectRenderQueueBoundaryFinalizations, 1u);
-        static bool loggedRenderQueueSceneBoundary = false;
-        if (!loggedRenderQueueSceneBoundary) {
-            logger->Info("[AML FSR] RenderQueue scene boundary finalized before native target switch: previous=%p next=%p FSR completed delta=%u failed delta=%u",
-                (void*)previousRenderQueueTarget, target,
-                completedAfter - completedBefore, failedAfter - failedBefore);
-            loggedRenderQueueSceneBoundary = true;
-        }
-    }
+    if (leavesCapturedSceneTarget)
+        __sync_fetch_and_add(&g_sceneRedirectRenderQueueTargetSwitches, 1u);
 
     g_renderThreadCurrentRwTarget = (uintptr_t)target;
     g_renderThreadTargetKnown = true;
@@ -3085,6 +3073,41 @@ SDECL_HOOK(void, EmuFlushAltRenderTarget)
 
 SDECL_HOOK(void, EmuSwapAltRenderTarget)
 {
+    // The native alternate-target swap is the preferred end-of-scene boundary.
+    // Keep redirection alive across intermediate RenderQueue target switches so
+    // later passes that return to the same scene target are still captured.
+    // Finalize only on the owning GL context/surface, immediately before the
+    // native swap changes which alternate target is considered the back target.
+    if (g_sceneRedirectActive && g_sceneFrame.active) {
+        const EGLContext currentContext = eglGetCurrentContext();
+        const EGLSurface currentSurface = eglGetCurrentSurface(EGL_DRAW);
+        if (currentContext == g_sceneFrame.context &&
+            currentSurface == g_sceneFrame.surface &&
+            currentContext != EGL_NO_CONTEXT &&
+            g_sceneFrame.capturedNativeBackTarget != 0 &&
+            ReadAltBackTargetGlobal() == g_sceneFrame.capturedNativeBackTarget) {
+            __sync_fetch_and_add(&g_sceneRedirectAltSwapFinalizeAttempts, 1u);
+            const unsigned int completedBefore =
+                __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
+            EndSceneResolutionRedirect();
+            const unsigned int completedAfter =
+                __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
+            if (!g_sceneFrame.active)
+                __sync_fetch_and_add(&g_sceneRedirectAltSwapFinalizeSuccesses, 1u);
+            static bool loggedAltSwapFinalize = false;
+            if (!loggedAltSwapFinalize) {
+                logger->Info("[AML FSR] Native alternate-target swap boundary: context=%p surface=%p target=%p destination=%d private=%u FSR completion delta=%u",
+                    (void*)currentContext, (void*)currentSurface,
+                    (void*)g_sceneFrame.capturedNativeBackTarget,
+                    g_sceneFrame.drawFbo, g_sceneTargetFbo,
+                    completedAfter - completedBefore);
+                loggedAltSwapFinalize = true;
+            }
+        } else {
+            __sync_fetch_and_add(&g_sceneRedirectAltSwapContextSkips, 1u);
+        }
+    }
+
     EmuSwapAltRenderTarget();
     __sync_fetch_and_add(&g_altSwapCalls, 1u);
     g_altBackTargetAfterSwap = ReadAltBackTargetGlobal();
@@ -4671,8 +4694,12 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLinearFallback, __ATOMIC_RELAXED));
-    fprintf(f,"RenderQueue consumer-thread scene-boundary finalizations=%u\n",
-        __atomic_load_n(&g_sceneRedirectRenderQueueBoundaryFinalizations, __ATOMIC_RELAXED));
+    fprintf(f,"RenderQueue consumer-thread switches away from captured scene target while redirect remained active=%u\n",
+        __atomic_load_n(&g_sceneRedirectRenderQueueTargetSwitches, __ATOMIC_RELAXED));
+    fprintf(f,"Native alternate-target swap finalization attempts=%u successes=%u context/surface skips=%u\n",
+        __atomic_load_n(&g_sceneRedirectAltSwapFinalizeAttempts, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectAltSwapFinalizeSuccesses, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectAltSwapContextSkips, __ATOMIC_RELAXED));
     fprintf(f,"Last redirected frame contents: private-target draws=%u vertices=%llu clears=%u draws-while-target-unbound=%u\n",
         __atomic_load_n(&g_sceneRedirectLastDrawCalls, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLastDrawVertices, __ATOMIC_RELAXED),
