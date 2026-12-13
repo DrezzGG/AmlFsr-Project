@@ -808,7 +808,7 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     GLenum error = firstPipelineError;
     if (error != GL_NO_ERROR)
     {
-        char message[128] = {};
+        char message[512] = {};
         snprintf(message, sizeof(message),
             "OpenGL error at %s: 0x%X (read FBO=%d status=0x%X buffer=0x%X color=%d/%d; draw FBO=%d status=0x%X buffer=0x%X color=%d/%d; preflight=0x%X; EASU=%u context=%p/%p)",
             firstPipelineStage[0] ? firstPipelineStage : "pipeline",
