@@ -106,6 +106,9 @@ static void AppendRuntimeCapabilities(bool computeAttempted, bool computeReady, 
 
 static bool g_contextProbeDone = false;
 static EGLContext g_lastObservedContext = EGL_NO_CONTEXT;
+static EGLDisplay g_lastObservedDisplay = EGL_NO_DISPLAY;
+static EGLSurface g_lastObservedDrawSurface = EGL_NO_SURFACE;
+static EGLSurface g_lastObservedReadSurface = EGL_NO_SURFACE;
 static EGLContext g_pendingDestroyedContext = EGL_NO_CONTEXT;
 static bool g_renderTraceInstalled = false;
 static const unsigned int kRenderTraceCaptureFrames = 240;
@@ -296,10 +299,22 @@ static void SetLiveProbeFailure(const char* stage, GLenum glError, EGLint eglErr
 // One-shot presentation-boundary probe. It copies the completed back buffer
 // into a private low-resolution RGBA8 target, runs EASU+RCAS, and presents it.
 // It never redirects or edits GTA's scene rendering.
+static unsigned int DrainGlErrorsBounded()
+{
+    unsigned int drained = 0;
+    for (; drained < 32; ++drained) {
+        if (glGetError() == GL_NO_ERROR) break;
+    }
+    return drained;
+}
+
 static bool RunLiveFrameProbe(EGLDisplay display, EGLSurface surface)
 {
     EGLint width = 0, height = 0;
-    while (glGetError() != GL_NO_ERROR) {}
+    if (DrainGlErrorsBounded() == 32) {
+        SetLiveProbeFailure("GL error queue did not clear after 32 reads; bounded live-frame probe aborted", GL_NO_ERROR, eglGetError());
+        return false;
+    }
     if (!eglQuerySurface(display, surface, EGL_WIDTH, &width))
     {
         SetLiveProbeFailure("eglQuerySurface(EGL_WIDTH) failed", glGetError(), eglGetError());
@@ -542,6 +557,18 @@ SDECL_HOOK(EGLBoolean, EglMakeCurrent,
     if (result != EGL_TRUE)
         logger->Error("[AML FSR] eglMakeCurrent failed: requestedContext=%p draw=%p read=%p eglError=0x%X",
             (void*)context, (void*)draw, (void*)read, (unsigned int)eglGetError());
+    if (result == EGL_TRUE) {
+        const bool bindingChanged = context != g_lastObservedContext ||
+            display != g_lastObservedDisplay || draw != g_lastObservedDrawSurface ||
+            read != g_lastObservedReadSurface;
+        if (bindingChanged) {
+            ResetSceneResolutionRedirectForEglTransition(
+                g_lastObservedContext, context, draw);
+            g_lastObservedDisplay = display;
+            g_lastObservedDrawSurface = draw;
+            g_lastObservedReadSurface = read;
+        }
+    }
     if (result == EGL_TRUE && g_pendingDestroyedContext != EGL_NO_CONTEXT &&
         context != g_pendingDestroyedContext)
     {
