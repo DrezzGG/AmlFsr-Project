@@ -899,16 +899,37 @@ static bool g_rqDrawIndexedHookAttempted = false, g_rqDrawIndexedHookInstalled =
 static bool g_rqDrawNonIndexedHookAttempted = false, g_rqDrawNonIndexedHookInstalled = false;
 static volatile uintptr_t g_renderThreadLastSelectedTarget = 0;
 static uintptr_t g_rqTargetSelectCommandSymbolAddress = 0;
-struct RenderQueueCommandEvent { unsigned int ready, sequence, eventType, frameEpoch, threadId; unsigned long long timestampNs; uintptr_t target, callerOffset, context, surface; char threadName[16]; };
+struct RenderQueueCommandEvent { unsigned int ready, sequence, eventType, frameEpoch, threadId; unsigned long long timestampNs; uintptr_t target, callerOffset, context, surface; GLint beforeFbo, afterFbo; GLint beforeViewport[4], afterViewport[4]; char threadName[16]; };
 static const unsigned int kRenderQueueCommandEventCapacity=256;
 static RenderQueueCommandEvent g_renderQueueCommandEvents[kRenderQueueCommandEventCapacity]={};
 static volatile unsigned int g_renderQueueCommandEventReserved=0;
-static void RecordRenderQueueCommandEvent(unsigned int type,uintptr_t target,uintptr_t caller){
- if(!g_captureRenderDiagnostics)return;
- const unsigned int seq=__sync_fetch_and_add(&g_renderQueueCommandEventReserved,1u);RenderQueueCommandEvent& e=g_renderQueueCommandEvents[seq%kRenderQueueCommandEventCapacity];
- __atomic_store_n(&e.ready,0u,__ATOMIC_RELAXED);e.sequence=seq;e.eventType=type;e.frameEpoch=__atomic_load_n(&g_renderFrameEpoch,__ATOMIC_ACQUIRE);e.threadId=(unsigned int)syscall(__NR_gettid);e.timestampNs=GetMonotonicTimestampNs();e.target=target;
- e.context=(uintptr_t)eglGetCurrentContext();e.surface=(uintptr_t)eglGetCurrentSurface(EGL_DRAW);GetCurrentThreadName(e.threadName);Dl_info di={};e.callerOffset=0;
- if(caller&&dladdr((void*)caller,&di)!=0&&di.dli_fbase)e.callerOffset=caller-(uintptr_t)di.dli_fbase;__atomic_store_n(&e.ready,seq+1u,__ATOMIC_RELEASE);
+static void RecordRenderQueueCommandEvent(unsigned int type, uintptr_t target, uintptr_t caller,
+    GLint beforeFbo, const GLint* beforeViewport, GLint afterFbo, const GLint* afterViewport)
+{
+    if (!g_captureRenderDiagnostics) return;
+    const unsigned int seq = __sync_fetch_and_add(&g_renderQueueCommandEventReserved, 1u);
+    RenderQueueCommandEvent& e = g_renderQueueCommandEvents[seq % kRenderQueueCommandEventCapacity];
+    __atomic_store_n(&e.ready, 0u, __ATOMIC_RELAXED);
+    e.sequence = seq;
+    e.eventType = type;
+    e.frameEpoch = __atomic_load_n(&g_renderFrameEpoch, __ATOMIC_ACQUIRE);
+    e.threadId = (unsigned int)syscall(__NR_gettid);
+    e.timestampNs = GetMonotonicTimestampNs();
+    e.target = target;
+    e.context = (uintptr_t)eglGetCurrentContext();
+    e.surface = (uintptr_t)eglGetCurrentSurface(EGL_DRAW);
+    e.beforeFbo = beforeFbo;
+    e.afterFbo = afterFbo;
+    for (unsigned int i = 0; i < 4; ++i) {
+        e.beforeViewport[i] = beforeViewport ? beforeViewport[i] : 0;
+        e.afterViewport[i] = afterViewport ? afterViewport[i] : 0;
+    }
+    GetCurrentThreadName(e.threadName);
+    Dl_info di = {};
+    e.callerOffset = 0;
+    if (caller && dladdr((void*)caller, &di) != 0 && di.dli_fbase)
+        e.callerOffset = caller - (uintptr_t)di.dli_fbase;
+    __atomic_store_n(&e.ready, seq + 1u, __ATOMIC_RELEASE);
 }
 
 // RenderQueue::ProcessCommand is the consumer-side dispatch point. Its ARM32
@@ -2015,14 +2036,32 @@ SDECL_HOOK(void, RqCommandTargetSelect, char** queueData)
     void* target = NULL;
     if (queueData && *queueData)
         memcpy(&target, *queueData, sizeof(target));
+
+    // Runs on the RenderQueue GL thread: capture actual state around native select.
+    GLint beforeFbo = -1, afterFbo = -1;
+    GLint beforeViewport[4] = {}, afterViewport[4] = {};
+    const bool hasContextBefore = eglGetCurrentContext() != EGL_NO_CONTEXT;
+    if (hasContextBefore) {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &beforeFbo);
+        glGetIntegerv(GL_VIEWPORT, beforeViewport);
+    }
+
     g_renderThreadCurrentRwTarget = (uintptr_t)target;
     g_renderThreadTargetKnown = true;
-    RecordRenderQueueCommandEvent(1u, (uintptr_t)target,
-        (uintptr_t)__builtin_return_address(0));
     __sync_fetch_and_add(&g_renderThreadTargetSelectCommandCalls, 1u);
-    __atomic_store_n(&g_renderThreadLastSelectedTarget,
-        (uintptr_t)target, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_renderThreadLastSelectedTarget, (uintptr_t)target, __ATOMIC_RELAXED);
+
     RqCommandTargetSelect(queueData);
+
+    const bool hasContextAfter = eglGetCurrentContext() != EGL_NO_CONTEXT;
+    if (hasContextAfter) {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &afterFbo);
+        glGetIntegerv(GL_VIEWPORT, afterViewport);
+    }
+    RecordRenderQueueCommandEvent(1u, (uintptr_t)target,
+        (uintptr_t)__builtin_return_address(0),
+        hasContextBefore ? beforeFbo : -1, beforeViewport,
+        hasContextAfter ? afterFbo : -1, afterViewport);
 }
 
 // Passive consumer-side command trace. No queue data or game state is modified.
@@ -3284,7 +3323,7 @@ void AppendRenderTraceDiagnostic()
     const unsigned int rqCaptured=rqTotal<kRenderQueueCommandEventCapacity?rqTotal:kRenderQueueCommandEventCapacity;
     fprintf(f,"RenderQueue/camera timeline records=%u total=%u capacity=%u (type 1=RQ target command, 2=camera begin, 3=camera end)\n",rqCaptured,rqTotal,kRenderQueueCommandEventCapacity);
     for(unsigned int n=0;n<rqCaptured;++n){const unsigned int seq=rqTotal-rqCaptured+n;const RenderQueueCommandEvent& e=g_renderQueueCommandEvents[seq%kRenderQueueCommandEventCapacity];if(__atomic_load_n(&e.ready,__ATOMIC_ACQUIRE)!=seq+1u)continue;
-      fprintf(f,"  event#%u type=%u epoch=%u tid=%u thread=%s mono_ns=%llu context=%p surface=%p object=%p caller+0x%lx\n",e.sequence,e.eventType,e.frameEpoch,e.threadId,e.threadName,e.timestampNs,(void*)e.context,(void*)e.surface,(void*)e.target,(unsigned long)e.callerOffset);}
+      fprintf(f,"  event#%u type=%u epoch=%u tid=%u thread=%s mono_ns=%llu context=%p surface=%p object=%p FBO=%d->%d VP=%d,%d,%dx%d -> %d,%d,%dx%d caller+0x%lx\n", e.sequence,e.eventType,e.frameEpoch,e.threadId,e.threadName,e.timestampNs,(void*)e.context,(void*)e.surface,(void*)e.target,e.beforeFbo,e.afterFbo,e.beforeViewport[0],e.beforeViewport[1],e.beforeViewport[2],e.beforeViewport[3],e.afterViewport[0],e.afterViewport[1],e.afterViewport[2],e.afterViewport[3],(unsigned long)e.callerOffset);}
     const unsigned int dispatchTotal = __atomic_load_n(&g_renderQueueDispatchReserved, __ATOMIC_ACQUIRE);
     const unsigned int dispatchCaptured = dispatchTotal < kRenderQueueDispatchCapacity ? dispatchTotal : kRenderQueueDispatchCapacity;
     fprintf(f,"\n[RenderQueue Command Dispatch Timeline]\n");
