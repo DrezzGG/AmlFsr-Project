@@ -556,6 +556,47 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     // framebuffer is name 0 and is a valid destination for presentation.
     if (!EnsureOutputTargets(outputWidth, outputHeight)) return false;
 
+    // Reject retired/incomplete destinations before submitting EASU or RCAS.
+    // A RenderWare FBO can be deleted between scene capture and present. In
+    // that case, do not spend a compute pass on an image that cannot be blitted.
+    // Keep the later pre-blit validation too: the destination can still change
+    // after this early check, so the final boundary remains authoritative.
+    if (destinationFramebuffer != 0 &&
+        glIsFramebuffer(destinationFramebuffer) != GL_TRUE) {
+        char message[192] = {};
+        snprintf(message, sizeof(message),
+            "Destination preflight rejected before EASU/RCAS: FBO=%u is no longer a live framebuffer; compute skipped",
+            destinationFramebuffer);
+        SetError(message);
+        return false;
+    }
+
+    GLint preflightPreviousDrawFbo = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &preflightPreviousDrawFbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destinationFramebuffer);
+    const GLenum destinationPreflightStatus =
+        glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)preflightPreviousDrawFbo);
+
+    GLint preflightRestoredDrawFbo = -1;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &preflightRestoredDrawFbo);
+    if (preflightRestoredDrawFbo != preflightPreviousDrawFbo) {
+        char message[192] = {};
+        snprintf(message, sizeof(message),
+            "Destination preflight could not restore draw FBO binding: expected=%d actual=%d",
+            preflightPreviousDrawFbo, preflightRestoredDrawFbo);
+        SetError(message);
+        return false;
+    }
+    if (destinationPreflightStatus != GL_FRAMEBUFFER_COMPLETE) {
+        char message[224] = {};
+        snprintf(message, sizeof(message),
+            "Destination preflight rejected before EASU/RCAS: FBO=%u status=0x%X; compute skipped",
+            destinationFramebuffer, (unsigned int)destinationPreflightStatus);
+        SetError(message);
+        return false;
+    }
+
     // Program link status is verified during initialization. Recheck periodically
     // to detect rare EGL context/name reuse without stalling every rendered frame.
     ++g_programValidationCountdown;
