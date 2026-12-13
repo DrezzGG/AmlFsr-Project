@@ -1,0 +1,21 @@
+# Native build outputs
+/build/
+/output/
+/obj/
+/libs/
+*.o
+*.a
+*.so
+*.apk
+*.aar
+
+# Downloaded dependencies and generated shader headers
+/.deps/
+/mod/
+/fsr_shaders_embedded.h
+
+# IDE and local tooling
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
