@@ -18,7 +18,7 @@
 
 static unsigned long long GetMonotonicTimestampNs();
 
-static const bool kEnableSceneRedirectForDiagnosticBuild = true; // Enable the guarded gameplay-only redirect at the verified GTA backbuffer callsite.
+static const bool kEnableSceneRedirectForDiagnosticBuild = false; // Safe rollback: the backbuffer fallback is not yet proven to capture the complete live RenderWare scene.
 
 #ifndef AML_FSR_BUILD_ID
 #define AML_FSR_BUILD_ID "UNKNOWN_BUILD"
