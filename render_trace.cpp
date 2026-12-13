@@ -2880,7 +2880,7 @@ void AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_rqDrawNonIndexedPayload[2], __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawNonIndexedPayload[3], __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_rqDrawNonIndexedLastCaller, __ATOMIC_RELAXED));
-    fprintf(f,"rqDrawIndexed GL state: FBO=%d viewport=%d,%d %dx%d program=%d RWtarget=%p\\n",
+    fprintf(f,"rqDrawIndexed GL state: FBO=%d viewport=%d,%d %dx%d program=%d RWtarget=%p\n",
         __atomic_load_n(&g_rqDrawIndexedFbo, __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawIndexedViewport[0], __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawIndexedViewport[1], __ATOMIC_RELAXED),
@@ -2888,7 +2888,7 @@ void AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_rqDrawIndexedViewport[3], __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawIndexedProgram, __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_rqDrawIndexedRwTarget, __ATOMIC_RELAXED));
-    fprintf(f,"rqDrawNonIndexed GL state: FBO=%d viewport=%d,%d %dx%d program=%d RWtarget=%p\\n",
+    fprintf(f,"rqDrawNonIndexed GL state: FBO=%d viewport=%d,%d %dx%d program=%d RWtarget=%p\n",
         __atomic_load_n(&g_rqDrawNonIndexedFbo, __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawNonIndexedViewport[0], __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawNonIndexedViewport[1], __ATOMIC_RELAXED),
