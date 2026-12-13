@@ -198,6 +198,12 @@ static thread_local SceneRedirectFrame g_sceneFrame = {};
 static thread_local bool g_sceneRedirectActive = false;
 static thread_local bool g_sceneRedirectTargetBound = false;
 static thread_local bool g_sceneInternalGl = false;
+// One redirection window per successful EGL present. Later target-select
+// commands in the same present remain native so UI/loading passes are not
+// repeatedly downscaled or sent through EASU+RCAS.
+static thread_local bool g_sceneRedirectConsumedForPresent = false;
+static volatile unsigned int g_sceneRedirectPresentLimitSkips = 0;
+static volatile unsigned int g_sceneRedirectPresentResets = 0;
 static GLuint g_sceneTargetFbo = 0;
 static GLuint g_sceneTargetTexture = 0;
 static GLuint g_sceneTargetDepthStencil = 0;
@@ -416,6 +422,10 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     }
     if (!IsFSREnabled()) { RecordSceneRedirectRejection(kSceneRejectFsrDisabled); return false; }
     if (g_sceneRedirectActive) { RecordSceneRedirectRejection(kSceneRejectAlreadyActive); return false; }
+    if (g_sceneRedirectConsumedForPresent) {
+        __sync_fetch_and_add(&g_sceneRedirectPresentLimitSkips, 1u);
+        return false;
+    }
 
     const EGLContext context = eglGetCurrentContext();
     if (context == EGL_NO_CONTEXT) {
@@ -502,6 +512,7 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
 
     g_sceneRedirectActive = true;
     g_sceneRedirectTargetBound = true;
+    g_sceneRedirectConsumedForPresent = true;
     g_sceneInternalGl = true;
     glBindFramebuffer(bindTarget, g_sceneTargetFbo);
     glViewport(0, 0, lowWidth, lowHeight);
@@ -641,6 +652,12 @@ void EndSceneResolutionRedirectAtFrameBoundary()
         return;
     }
     EndSceneResolutionRedirect();
+}
+
+void SceneResolutionRedirectOnSuccessfulPresent()
+{
+    g_sceneRedirectConsumedForPresent = false;
+    __sync_fetch_and_add(&g_sceneRedirectPresentResets, 1u);
 }
 static GLuint g_lastDrawFbo = 0;
 static GLint g_lastDrawViewport[4] = {};
@@ -1351,32 +1368,38 @@ SDECL_HOOK(void, GlBindFramebuffer, GLenum target, GLuint framebuffer)
     // a guarded fallback. Begin performs EGL, viewport, sample and FBO checks.
     if (!g_sceneRedirectActive && affectsDraw && target == GL_FRAMEBUFFER &&
         framebuffer == 0 && IsKnownGameBackbufferBindCallsite(caller)) {
-        __sync_fetch_and_add(&g_defaultBackbufferBindChecks, 1u);
-        EGLDisplay display = eglGetCurrentDisplay();
-        EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
-        EGLint surfaceWidth = 0, surfaceHeight = 0;
-        GLint viewport[4] = {};
-        glGetIntegerv(GL_VIEWPORT, viewport);
-        const bool surfaceValid = display != EGL_NO_DISPLAY &&
-            surface != EGL_NO_SURFACE &&
-            eglQuerySurface(display, surface, EGL_WIDTH, &surfaceWidth) &&
-            eglQuerySurface(display, surface, EGL_HEIGHT, &surfaceHeight) &&
-            surfaceWidth > 0 && surfaceHeight > 0;
-        memcpy(g_defaultBackbufferLastViewport, viewport, sizeof(viewport));
-        g_defaultBackbufferLastSurfaceWidth = surfaceWidth;
-        g_defaultBackbufferLastSurfaceHeight = surfaceHeight;
-        if (surfaceValid && viewport[0] == 0 && viewport[1] == 0 &&
-            viewport[2] == surfaceWidth && viewport[3] == surfaceHeight) {
-            __sync_fetch_and_add(&g_defaultBackbufferBindMatches, 1u);
-            __sync_fetch_and_add(&g_defaultBackbufferBeginAttempts, 1u);
-            if (BeginSceneResolutionRedirectForRenderTarget(
-                    target, 0, (int)surfaceWidth, (int)surfaceHeight)) {
-                __sync_fetch_and_add(&g_defaultBackbufferBeginSuccess, 1u);
+        if (g_sceneRedirectConsumedForPresent) {
+            // A second null-target selection closes the first capture above.
+            // Keep the remainder of this present on the native back buffer.
+            __sync_fetch_and_add(&g_sceneRedirectPresentLimitSkips, 1u);
+        } else {
+            __sync_fetch_and_add(&g_defaultBackbufferBindChecks, 1u);
+            EGLDisplay display = eglGetCurrentDisplay();
+            EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+            EGLint surfaceWidth = 0, surfaceHeight = 0;
+            GLint viewport[4] = {};
+            glGetIntegerv(GL_VIEWPORT, viewport);
+            const bool surfaceValid = display != EGL_NO_DISPLAY &&
+                surface != EGL_NO_SURFACE &&
+                eglQuerySurface(display, surface, EGL_WIDTH, &surfaceWidth) &&
+                eglQuerySurface(display, surface, EGL_HEIGHT, &surfaceHeight) &&
+                surfaceWidth > 0 && surfaceHeight > 0;
+            memcpy(g_defaultBackbufferLastViewport, viewport, sizeof(viewport));
+            g_defaultBackbufferLastSurfaceWidth = surfaceWidth;
+            g_defaultBackbufferLastSurfaceHeight = surfaceHeight;
+            if (surfaceValid && viewport[0] == 0 && viewport[1] == 0 &&
+                viewport[2] == surfaceWidth && viewport[3] == surfaceHeight) {
+                __sync_fetch_and_add(&g_defaultBackbufferBindMatches, 1u);
+                __sync_fetch_and_add(&g_defaultBackbufferBeginAttempts, 1u);
+                if (BeginSceneResolutionRedirectForRenderTarget(
+                        target, 0, (int)surfaceWidth, (int)surfaceHeight)) {
+                    __sync_fetch_and_add(&g_defaultBackbufferBeginSuccess, 1u);
+                } else {
+                    __sync_fetch_and_add(&g_defaultBackbufferBeginRejected, 1u);
+                }
             } else {
                 __sync_fetch_and_add(&g_defaultBackbufferBeginRejected, 1u);
             }
-        } else {
-            __sync_fetch_and_add(&g_defaultBackbufferBeginRejected, 1u);
         }
     }
 
@@ -2572,6 +2595,9 @@ void AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLinearFallback, __ATOMIC_RELAXED));
+    fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
+        __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
     fprintf(f,"Rejected: draw=false=%u FSR-disabled=%u already-active=%u no-context=%u no-surface=%u surface-query=%u framebuffer-state=%u invalid-scale=%u FSR-init=%u target-allocation=%u\n",
         __atomic_load_n(&g_sceneRedirectRejects[kSceneRejectDrawFalse], __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectRejects[kSceneRejectFsrDisabled], __ATOMIC_RELAXED),
