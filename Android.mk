@@ -19,7 +19,8 @@ LOCAL_CPPFLAGS := -std=c++17 -O2 -DNDEBUG -fvisibility=hidden -DAML_FSR_BUILD_ID
 LOCAL_C_INCLUDES += \
     $(LOCAL_PATH) \
     $(LOCAL_PATH)/.deps/AndroidModLoader/template_of_mod \
-    $(LOCAL_PATH)/.deps/SAUtils
+    $(LOCAL_PATH)/.deps/SAUtils \
+    $(LOCAL_PATH)/.deps/aml-psdk
 
 LOCAL_LDLIBS := -llog -ldl -landroid -lEGL -lGLESv2
 

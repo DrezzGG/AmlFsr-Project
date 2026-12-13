@@ -28,7 +28,9 @@ jobs:
           mkdir -p .deps
           git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git .deps/AndroidModLoader
           git clone --depth 1 https://github.com/AndroidModLoader/SAUtils.git .deps/SAUtils
+git clone --depth 1 https://github.com/AndroidModLoader/aml-psdk.git .deps/aml-psdk
           test -f .deps/SAUtils/isautils.h
+test -f .deps/aml-psdk/aml-psdk/game_sa/Events.h
           cp -R .deps/AndroidModLoader/template_of_mod/mod ./mod
 
       - name: Verify source files
@@ -40,6 +42,7 @@ jobs:
           test -f render_trace.cpp
           test -f render_trace.h
           test -f .deps/SAUtils/isautils.h
+test -f .deps/aml-psdk/aml-psdk/game_sa/Events.h
           test -f mod/amlmod.h
           test -f mod/logger.h
           test -f mod/logger.cpp
