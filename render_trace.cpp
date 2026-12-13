@@ -987,6 +987,19 @@ static volatile uintptr_t g_altBackTargetAfterSet = 0, g_altBackTargetAfterBind 
 static volatile uintptr_t g_altBackTargetAfterFlush = 0, g_altBackTargetAfterSwap = 0;
 static volatile int g_altLastWidth = 0, g_altLastHeight = 0;
 static volatile unsigned int g_altLastNoRenderTarget = 0;
+static uintptr_t g_idleSymbolAddress = 0, g_render2dSymbolAddress = 0;
+static bool g_idleHookInstalled = false, g_render2dHookInstalled = false;
+static volatile unsigned int g_idleCalls = 0, g_render2dCalls = 0;
+struct NativeFrameBoundarySnapshot {
+    uintptr_t context, surface, rwTarget, callerOffset;
+    unsigned int threadId;
+    GLint drawFbo;
+    GLint viewport[4];
+    unsigned long long timestampNs;
+};
+static NativeFrameBoundarySnapshot g_idleEntrySnapshot = {}, g_idleExitSnapshot = {};
+static NativeFrameBoundarySnapshot g_render2dEntrySnapshot = {}, g_render2dExitSnapshot = {};
+
 
 struct AltHookInstallRecord {
     uintptr_t symbolAddress;
@@ -1021,6 +1034,47 @@ static unsigned int ReadAltFlushedGlobal()
 {
     return g_altFlushedGlobal ?
         (unsigned int)(*(volatile unsigned char*)g_altFlushedGlobal) : 0xFFFFFFFFu;
+}
+
+static void CaptureNativeFrameBoundary(NativeFrameBoundarySnapshot* snapshot,
+    uintptr_t caller)
+{
+    if (!snapshot) return;
+    memset(snapshot, 0, sizeof(*snapshot));
+    snapshot->threadId = (unsigned int)syscall(__NR_gettid);
+    snapshot->timestampNs = GetMonotonicTimestampNs();
+    snapshot->callerOffset = caller;
+    Dl_info callerInfo = {};
+    if (caller && dladdr((void*)caller, &callerInfo) != 0 &&
+        callerInfo.dli_fbase && callerInfo.dli_fname &&
+        strstr(callerInfo.dli_fname, "libGTASA.so"))
+        snapshot->callerOffset = caller - (uintptr_t)callerInfo.dli_fbase;
+    snapshot->context = (uintptr_t)eglGetCurrentContext();
+    snapshot->surface = (uintptr_t)eglGetCurrentSurface(EGL_DRAW);
+    snapshot->rwTarget = ReadAltBackTargetGlobal();
+    snapshot->drawFbo = -1;
+    if (snapshot->context != (uintptr_t)EGL_NO_CONTEXT) {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &snapshot->drawFbo);
+        glGetIntegerv(GL_VIEWPORT, snapshot->viewport);
+    }
+}
+
+SDECL_HOOK(void, IdleBoundary, void* param, bool firstFrame)
+{
+    const uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    CaptureNativeFrameBoundary(&g_idleEntrySnapshot, caller);
+    __sync_fetch_and_add(&g_idleCalls, 1u);
+    IdleBoundary(param, firstFrame);
+    CaptureNativeFrameBoundary(&g_idleExitSnapshot, caller);
+}
+
+SDECL_HOOK(void, Render2dStuffBoundary)
+{
+    const uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    CaptureNativeFrameBoundary(&g_render2dEntrySnapshot, caller);
+    __sync_fetch_and_add(&g_render2dCalls, 1u);
+    Render2dStuffBoundary();
+    CaptureNativeFrameBoundary(&g_render2dExitSnapshot, caller);
 }
 
 static uintptr_t GetRenderTargetForCurrentGlThread()
@@ -2715,6 +2769,28 @@ void InstallRenderWareTraceHooks(void* gameHandle)
         g_altDrawingSymbolAddress, (void*)&HookOf_EmuIsAltDrawing,
         (void**)&EmuIsAltDrawing, &g_altDrawingHook);
 
+
+    const char* idleSymbol = "_Z4IdlePvb";
+    const char* render2dSymbol = "_Z13Render2dStuffv";
+    g_idleSymbolAddress = aml->GetSym(gameHandle, idleSymbol);
+    g_render2dSymbolAddress = aml->GetSym(gameHandle, render2dSymbol);
+    LogGameSymbol("Idle(void*,bool)", g_idleSymbolAddress);
+    LogGameSymbol("Render2dStuff()", g_render2dSymbolAddress);
+    if (g_idleSymbolAddress) {
+        g_idleHookInstalled = aml->Hook((void*)g_idleSymbolAddress,
+            (void*)(&HookOf_IdleBoundary), (void**)(&IdleBoundary));
+        logger->Info("[AML FSR] Idle boundary hook: %s symbol=%p original=%p",
+            g_idleHookInstalled ? "INSTALLED" : "FAILED",
+            (void*)g_idleSymbolAddress, (void*)IdleBoundary);
+    }
+    if (g_render2dSymbolAddress) {
+        g_render2dHookInstalled = aml->Hook((void*)g_render2dSymbolAddress,
+            (void*)(&HookOf_Render2dStuffBoundary), (void**)(&Render2dStuffBoundary));
+        logger->Info("[AML FSR] Render2dStuff boundary hook: %s symbol=%p original=%p",
+            g_render2dHookInstalled ? "INSTALLED" : "FAILED",
+            (void*)g_render2dSymbolAddress, (void*)Render2dStuffBoundary);
+    }
+
     const char* selectSymbol = "_ZN14RQRenderTarget6SelectEPS_b";
     const char* viewportSymbol = "_ZN14RQRenderTarget8ViewportEiijj";
     const char* cameraBeginSymbol = "_Z26_rwOpenGLCameraBeginUpdatePvS_i";
@@ -2913,6 +2989,47 @@ void AppendRenderTraceDiagnostic()
     fprintf(f,"Private scene target: FBO=%u colorTexture=%u depthRenderbuffer=%u size=%dx%d low=%dx%d\n",
         g_sceneTargetFbo, g_sceneTargetTexture, g_sceneTargetDepthStencil,
         g_sceneTargetWidth, g_sceneTargetHeight, g_sceneTargetLowWidth, g_sceneTargetLowHeight);
+
+    fprintf(f,"\\n[Native Main Frame Boundaries - GTA SA 2.00]\\n");
+    fprintf(f,"Idle symbol=%p hook=%s calls=%u\\n",
+        (void*)g_idleSymbolAddress, g_idleHookInstalled ? "INSTALLED" : "FAILED",
+        __atomic_load_n(&g_idleCalls, __ATOMIC_RELAXED));
+    fprintf(f,"Render2dStuff symbol=%p hook=%s calls=%u\\n",
+        (void*)g_render2dSymbolAddress, g_render2dHookInstalled ? "INSTALLED" : "FAILED",
+        __atomic_load_n(&g_render2dCalls, __ATOMIC_RELAXED));
+    fprintf(f,"Idle entry: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\\n",
+        g_idleEntrySnapshot.threadId, (void*)g_idleEntrySnapshot.context,
+        (void*)g_idleEntrySnapshot.surface, g_idleEntrySnapshot.drawFbo,
+        g_idleEntrySnapshot.viewport[0], g_idleEntrySnapshot.viewport[1],
+        g_idleEntrySnapshot.viewport[2], g_idleEntrySnapshot.viewport[3],
+        (void*)g_idleEntrySnapshot.rwTarget,
+        (unsigned int)g_idleEntrySnapshot.callerOffset,
+        g_idleEntrySnapshot.timestampNs);
+    fprintf(f,"Idle exit: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\\n",
+        g_idleExitSnapshot.threadId, (void*)g_idleExitSnapshot.context,
+        (void*)g_idleExitSnapshot.surface, g_idleExitSnapshot.drawFbo,
+        g_idleExitSnapshot.viewport[0], g_idleExitSnapshot.viewport[1],
+        g_idleExitSnapshot.viewport[2], g_idleExitSnapshot.viewport[3],
+        (void*)g_idleExitSnapshot.rwTarget,
+        (unsigned int)g_idleExitSnapshot.callerOffset,
+        g_idleExitSnapshot.timestampNs);
+    fprintf(f,"Render2d entry: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\\n",
+        g_render2dEntrySnapshot.threadId, (void*)g_render2dEntrySnapshot.context,
+        (void*)g_render2dEntrySnapshot.surface, g_render2dEntrySnapshot.drawFbo,
+        g_render2dEntrySnapshot.viewport[0], g_render2dEntrySnapshot.viewport[1],
+        g_render2dEntrySnapshot.viewport[2], g_render2dEntrySnapshot.viewport[3],
+        (void*)g_render2dEntrySnapshot.rwTarget,
+        (unsigned int)g_render2dEntrySnapshot.callerOffset,
+        g_render2dEntrySnapshot.timestampNs);
+    fprintf(f,"Render2d exit: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\\n",
+        g_render2dExitSnapshot.threadId, (void*)g_render2dExitSnapshot.context,
+        (void*)g_render2dExitSnapshot.surface, g_render2dExitSnapshot.drawFbo,
+        g_render2dExitSnapshot.viewport[0], g_render2dExitSnapshot.viewport[1],
+        g_render2dExitSnapshot.viewport[2], g_render2dExitSnapshot.viewport[3],
+        (void*)g_render2dExitSnapshot.rwTarget,
+        (unsigned int)g_render2dExitSnapshot.callerOffset,
+        g_render2dExitSnapshot.timestampNs);
+
     fprintf(f,"\n[Native GTA SA Alternate Render Target]\n");
     fprintf(f,"Symbols: Set=%s Bind=%s Flush=%s Swap=%s IsAlt=%s IsDrawing=%s backTargetGlobal=%s NoRenderTargetGlobal=%s\n",
         g_altSetSymbolAddress ? "YES" : "NO", g_altBindSymbolAddress ? "YES" : "NO",
