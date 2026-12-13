@@ -12,6 +12,7 @@
 #include "renderer_config.h"
 #include "fsr_engine.h"
 #include "render_trace.h"
+#include "loading_diagnostics.h"
 
 // Start each plugin load with a clean diagnostic session. The previous
 // append-only log could contain several launches and make old redirect counters
@@ -108,6 +109,7 @@ static bool g_contextProbeDone = false;
 static EGLContext g_lastObservedContext = EGL_NO_CONTEXT;
 static EGLContext g_pendingDestroyedContext = EGL_NO_CONTEXT;
 static bool g_renderTraceInstalled = false;
+static bool g_postLoadCaptureWaitingLogged = false;
 static const unsigned int kRenderTraceCaptureFrames = 240;
 static unsigned int g_presentedFrames = 0;
 static bool g_traceSnapshotWritten = false;
@@ -708,7 +710,16 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     // If the game keeps its RenderWare scene target bound through presentation,
     // finish EASU+RCAS before the EGL surface is swapped.
     EndSceneResolutionRedirectAtFrameBoundary();
-    const bool captureBoundary = g_renderTraceInstalled && !g_traceSnapshotWritten && g_logSaveState != 3;
+    const bool gameLoadComplete = IsGameLoadingComplete();
+    if (g_renderTraceInstalled && !gameLoadComplete && !g_postLoadCaptureWaitingLogged) {
+        logger->Info("[AML FSR] Render trace capture deferred until New Game/Load Game completion");
+        g_postLoadCaptureWaitingLogged = true;
+    }
+    // Capture the first 240 successful frames AFTER loading. The previous
+    // startup-relative window was exhausted while the loading screen was still
+    // active, so its snapshot could not describe the black gameplay frame.
+    const bool captureBoundary = g_renderTraceInstalled && gameLoadComplete &&
+        !g_traceSnapshotWritten && g_logSaveState != 3;
     // The final diagnostic needs the newest pre-swap state, not 180 identical
     // per-frame probes. Capture only on the frame expected to finish the window;
     // if eglSwapBuffers fails, the next attempt captures again.
@@ -717,42 +728,9 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     if (capturePresentationSnapshot)
         CapturePresentationBoundary(display, surface);
 
-    // Do not gate this diagnostic on the standalone self-test flag. That flag
-    // is reset whenever EGL switches contexts, while the render-trace frame
-    // counter intentionally survives those transitions. The live probe itself
-    // validates its current GL programs and reports a precise failure safely.
-    if (!g_liveFrameProbeAttempted &&
-        g_presentedFrames >= (kRenderTraceCaptureFrames - 1))
-    {
-        g_liveFrameProbeAttempted = true;
-        logger->Info("[AML FSR] Live-frame probe trigger reached: presents=%u selfTestDone=%s selfTestPassed=%s context=%p surface=%p",
-            g_presentedFrames, g_fsrSelfTestDone ? "YES" : "NO",
-            g_fsrSelfTestPassed ? "YES" : "NO",
-            (void*)eglGetCurrentContext(), (void*)surface);
-        g_liveFrameProbePassed = RunLiveFrameProbe(display, surface);
-        char path[1200] = {};
-        if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path)))
-        {
-            FILE* file = fopen(path, "a");
-            if (file)
-            {
-                fprintf(file, "\n[Live GTA Frame FSR Probe]\n");
-                fprintf(file, "Attempted: YES\n");
-                fprintf(file, "Present count at trigger: %u\n", g_presentedFrames);
-                fprintf(file, "Self-test done: %s\n", g_fsrSelfTestDone ? "YES" : "NO");
-                fprintf(file, "Self-test passed: %s\n", g_fsrSelfTestPassed ? "YES" : "NO");
-                fprintf(file, "EGL context: %p\n", (void*)eglGetCurrentContext());
-                fprintf(file, "Result: %s\n", g_liveFrameProbePassed ? "PASSED" : "FAILED");
-                fprintf(file, "Source: %d x %d\n", g_liveFrameWidth, g_liveFrameHeight);
-                fprintf(file, "Low resolution: %d x %d\n", g_liveLowWidth, g_liveLowHeight);
-                fprintf(file, "Details: %s\n", g_liveFrameProbeDetails);
-                bool flushOk = fflush(file) == 0; int closeResult = fclose(file);
-                if (logger && (!flushOk || closeResult != 0)) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_WRITE_ERROR: live probe flush=%s close=%d errno=%d", flushOk ? "OK" : "FAILED", closeResult, errno);
-            }
-            else if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: live probe %s errno=%d", path, errno);
-        }
-        else if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_PATH_ERROR: live probe results");
-    }
+    // Deliberately do not run the standalone back-buffer blit/FSR probe in
+    // normal gameplay. It mutates the presented back buffer and is not needed
+    // to validate the scene redirect; the post-load render trace is read-only.
 
     if(captureBoundary)RenderTraceOnSwapBegin(display,surface);
     // Disabled in the performance diagnostic build: the old status overlay
