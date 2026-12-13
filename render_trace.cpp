@@ -3337,15 +3337,61 @@ static RenderTargetInfo* FindRecordedRenderTarget(uintptr_t object)
     return NULL;
 }
 
+// Probe a framebuffer without consuming the game's GL error queue. Binding a
+// valid FBO and asking for its status is non-destructive; verify both the
+// requested binding and restoration of the previous draw target explicitly.
+static bool ProbeDrawFramebufferStatus(GLuint framebuffer, GLenum* status,
+    GLint* observedBinding, GLint* restoredBinding)
+{
+    if (!framebuffer || !status || !observedBinding || !restoredBinding)
+        return false;
+
+    GLint previousDrawFbo = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFbo);
+    const bool wasInternal = g_sceneInternalGl;
+    g_sceneInternalGl = true;
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, observedBinding);
+    *status = (*observedBinding == (GLint)framebuffer)
+        ? glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) : 0;
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previousDrawFbo);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, restoredBinding);
+    g_sceneInternalGl = wasInternal;
+
+    return *observedBinding == (GLint)framebuffer &&
+        *restoredBinding == previousDrawFbo;
+}
+
 static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
 {
     const GLuint original = (GLuint)frame.drawFbo;
-    if (original == 0 || glIsFramebuffer(original) == GL_TRUE)
+    if (original == 0)
         return original;
 
-    // A RenderWare target can be destroyed at the tail of a frame while its
-    // captured GL name is still stored in the redirect frame. Only substitute
-    // the currently selected target when every identity and size check agrees.
+    // glIsFramebuffer only says that the name is still an FBO object. It does
+    // not say that the object has valid color/depth attachments. The latest
+    // device trace showed a live FBO 86 with status 0x8CD7 and no attachments,
+    // while the active native RenderWare target was complete FBO 89.
+    const bool originalExists = glIsFramebuffer(original) == GL_TRUE;
+    GLenum originalStatus = 0;
+    GLint originalObservedBinding = -1, originalRestoredBinding = -1;
+    if (originalExists) {
+        if (!ProbeDrawFramebufferStatus(original, &originalStatus,
+                &originalObservedBinding, &originalRestoredBinding)) {
+            logger->Error("[AML FSR] Could not safely probe captured destination FBO=%u (status=0x%X bound=%d restored=%d); keeping native destination",
+                original, (unsigned int)originalStatus,
+                originalObservedBinding, originalRestoredBinding);
+            return original;
+        }
+        if (originalStatus == GL_FRAMEBUFFER_COMPLETE)
+            return original;
+    }
+
+    // The replacement is eligible only if it is the currently selected native
+    // backTarget, in the exact EGL context/surface and at the captured size.
+    // This avoids substituting an unrelated but otherwise complete FBO.
     const EGLContext context = eglGetCurrentContext();
     const EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
     if (context == EGL_NO_CONTEXT || context != frame.context ||
@@ -3370,30 +3416,24 @@ static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
     if (glIsFramebuffer(candidate) != GL_TRUE)
         return original;
 
-    GLint previousDrawFbo = 0;
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFbo);
-    const bool wasInternal = g_sceneInternalGl;
-    g_sceneInternalGl = true;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, candidate);
-    const GLenum candidateStatus = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
-    const GLenum probeError = glGetError();
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previousDrawFbo);
-    const GLenum restoreError = glGetError();
-    g_sceneInternalGl = wasInternal;
-
-    if (candidateStatus != GL_FRAMEBUFFER_COMPLETE ||
-        probeError != GL_NO_ERROR || restoreError != GL_NO_ERROR) {
-        logger->Error("[AML FSR] Retired destination FBO=%u; replacement candidate FBO=%u rejected (status=0x%X probe=0x%X restore=0x%X)",
-            original, candidate, (unsigned int)candidateStatus,
-            (unsigned int)probeError, (unsigned int)restoreError);
-        while (glGetError() != GL_NO_ERROR) {}
+    GLenum candidateStatus = 0;
+    GLint candidateObservedBinding = -1, candidateRestoredBinding = -1;
+    if (!ProbeDrawFramebufferStatus(candidate, &candidateStatus,
+            &candidateObservedBinding, &candidateRestoredBinding) ||
+        candidateStatus != GL_FRAMEBUFFER_COMPLETE) {
+        logger->Error("[AML FSR] Captured destination FBO=%u %s (status=0x%X); active RenderWare candidate FBO=%u rejected (status=0x%X bound=%d restored=%d)",
+            original, originalExists ? "is incomplete" : "was retired",
+            (unsigned int)originalStatus, candidate,
+            (unsigned int)candidateStatus,
+            candidateObservedBinding, candidateRestoredBinding);
         return original;
     }
 
     frame.destinationRetargeted = true;
-    logger->Info("[AML FSR] Retired scene destination FBO=%u safely retargeted to active RenderWare FBO=%u (target=%p size=%dx%d context=%p)",
-        original, candidate, (void*)selectedTarget, frame.width, frame.height,
-        (void*)context);
+    logger->Info("[AML FSR] Captured destination FBO=%u %s (status=0x%X); safely retargeted to complete active RenderWare FBO=%u (target=%p size=%dx%d context=%p)",
+        original, originalExists ? "is incomplete" : "was retired",
+        (unsigned int)originalStatus, candidate, (void*)selectedTarget,
+        frame.width, frame.height, (void*)context);
     return candidate;
 }
 
