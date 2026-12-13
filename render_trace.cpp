@@ -206,6 +206,8 @@ static thread_local bool g_sceneInternalGl = false;
 // commands in the same present remain native so UI/loading passes are not
 // repeatedly downscaled or sent through EASU+RCAS.
 static thread_local bool g_sceneRedirectConsumedForPresent = false;
+// Last settings generation consumed by this EGL render thread.
+static thread_local unsigned int g_sceneModeGenerationSeen = 0;
 // Classify the previously completed frame before allowing the default-backbuffer
 // fallback. Menu/loading frames in the device trace contain only small UI quads;
 // real gameplay must show sustained triangle geometry before FSR is enabled.
@@ -771,6 +773,44 @@ void DisableRenderTraceCapture()
 
 void EndSceneResolutionRedirectAtFrameBoundary()
 {
+    const unsigned int modeGeneration = GetFSRModeGeneration();
+    if (modeGeneration != g_sceneModeGenerationSeen) {
+        const bool redirectWasActive = g_sceneRedirectActive;
+        const EGLContext currentContext = eglGetCurrentContext();
+        if (redirectWasActive && currentContext != g_sceneFrame.context) {
+            logger->Error("[AML FSR] MODE_TRANSITION_DEFERRED generation=%u: active scene belongs to another EGL context",
+                modeGeneration);
+            return;
+        }
+
+        // Finish any scene captured under the previous preset before allowing
+        // the new mode/scale to control the next frame's redirect.
+        if (redirectWasActive)
+            EndSceneResolutionRedirect();
+        g_sceneRedirectConsumedForPresent = false;
+        g_sceneRedirectTargetBound = false;
+        g_sceneModeGenerationSeen = modeGeneration;
+
+        const int mode = GetFSRMode();
+        const int scale = GetFSRScalePercent();
+        logger->Info("[AML FSR] MODE_TRANSITION generation=%u mode=%d scale=%d%% previousRedirect=%s action=FRAME_BOUNDARY_SYNC",
+            modeGeneration, mode, scale, redirectWasActive ? "ACTIVE_FINALIZED" : "INACTIVE");
+        char path[1200] = {};
+        if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
+            FILE* file = fopen(path, "a");
+            if (file) {
+                fprintf(file, "\n[FSR Runtime Mode Transition]\n");
+                fprintf(file, "Generation: %u\nMode: %d (%s)\nRender scale: %d%%\n",
+                    modeGeneration, mode, mode == 0 ? "Native" : GetFSRPresetName(mode - 1), scale);
+                fprintf(file, "Redirect active before sync: %s\n",
+                    redirectWasActive ? "YES" : "NO");
+                fprintf(file, "Action: finalized previous scene at EGL frame boundary; reset per-present redirect state\n");
+                fflush(file);
+                fclose(file);
+            }
+        }
+    }
+
     if (!g_sceneRedirectActive) return;
     if (eglGetCurrentContext() != g_sceneFrame.context) {
         logger->Error("[AML FSR] Cannot close scene redirect at present: EGL context changed; native target will be restored on the next matching bind");
