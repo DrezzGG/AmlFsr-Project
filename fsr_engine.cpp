@@ -186,6 +186,50 @@ static uint64_t FSR_MonotonicNs()
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static EGLContext g_initFailureContext = EGL_NO_CONTEXT;
+static unsigned int g_initFailureCount = 0;
+static uint64_t g_initRetryAfterNs = 0;
+
+static bool RecordInitializationFailure(EGLContext context)
+{
+    if (g_initFailureContext != context) {
+        g_initFailureContext = context;
+        g_initFailureCount = 0;
+    }
+    ++g_initFailureCount;
+    // Permit one controlled retry after three seconds. A second failure
+    // disables further compile/retry loops for this EGL context; a new context
+    // gets a clean attempt automatically.
+    g_initRetryAfterNs = g_initFailureCount >= 2
+        ? UINT64_MAX : FSR_MonotonicNs() + 3000000000ULL;
+    return false;
+}
+
+static bool InitializationRetrySuppressed(EGLContext context)
+{
+    if (g_initFailureContext != context) {
+        g_initFailureContext = context;
+        g_initFailureCount = 0;
+        g_initRetryAfterNs = 0;
+    }
+    if (g_initFailureCount >= 2 || FSR_MonotonicNs() < g_initRetryAfterNs) {
+        // Avoid logger/disk I/O on every frame while the retry is suppressed.
+        snprintf(g_lastError, sizeof(g_lastError),
+            "FSR initialization retry deferred after failure in this EGL context");
+        return true;
+    }
+    return false;
+}
+
+static unsigned int DrainGlErrorsBounded()
+{
+    unsigned int drained = 0;
+    for (; drained < 32; ++drained) {
+        if (glGetError() == GL_NO_ERROR) break;
+    }
+    return drained;
+}
+
 static void AppendFsrInitializationTiming(EGLContext context,
     uint64_t totalNs, uint64_t easuNs, uint64_t rcasNs,
     bool success, const char* error)
@@ -353,6 +397,7 @@ bool FSR_Initialize()
     const EGLContext initContext = eglGetCurrentContext();
     if (initContext == EGL_NO_CONTEXT) { SetError("FSR_Initialize called without a current EGL context"); return false; }
     if (g_initialized && g_initializedContext == initContext) return true;
+    if (InitializationRetrySuppressed(initContext)) return false;
     if (g_initialized && g_initializedContext != initContext)
     {
         // GL object names belong to their creating context. Do not delete them
@@ -370,7 +415,7 @@ bool FSR_Initialize()
         g_initialized = false;
         g_initializedContext = EGL_NO_CONTEXT;
     }
-    if (!LoadFsrGlesEntryPoints()) return false;
+    if (!LoadFsrGlesEntryPoints()) return RecordInitializationFailure(initContext);
 
     GLint major = 0, minor = 0;
     glGetIntegerv(GL_MAJOR_VERSION, &major);
@@ -378,7 +423,7 @@ bool FSR_Initialize()
     if (major < 3 || (major == 3 && minor < 2))
     {
         SetError("OpenGL ES 3.2 is required; compute pipeline was not initialized");
-        return false;
+        return RecordInitializationFailure(initContext);
     }
 
     GLint maxTextureSize = 0;
@@ -386,7 +431,7 @@ bool FSR_Initialize()
     if (maxTextureSize <= 0)
     {
         SetError("Could not query GL_MAX_TEXTURE_SIZE during initialization");
-        return false;
+        return RecordInitializationFailure(initContext);
     }
     g_maxTextureSize = maxTextureSize;
     g_programValidationCountdown = 0;
@@ -399,7 +444,7 @@ bool FSR_Initialize()
     if (!g_easuProgram) {
         AppendFsrInitializationTiming(initContext, FSR_MonotonicNs() - initStartNs,
             easuCompileNs, 0, false, FSR_GetLastError());
-        return false;
+        return RecordInitializationFailure(initContext);
     }
 
     stageStartNs = FSR_MonotonicNs();
@@ -411,7 +456,7 @@ bool FSR_Initialize()
         g_easuProgram = 0;
         AppendFsrInitializationTiming(initContext, FSR_MonotonicNs() - initStartNs,
             easuCompileNs, rcasCompileNs, false, FSR_GetLastError());
-        return false;
+        return RecordInitializationFailure(initContext);
     }
 
     GLint previousUniformBuffer = 0;
@@ -432,12 +477,15 @@ bool FSR_Initialize()
     {
         SetError("Could not allocate all fixed-size FSR uniform-buffer ring slots");
         FSR_Shutdown();
-        return false;
+        return RecordInitializationFailure(initContext);
     }
     memset(g_constantsBufferFences, 0, sizeof(g_constantsBufferFences));
     memset(g_constantsBufferSlotPoisoned, 0, sizeof(g_constantsBufferSlotPoisoned));
     g_constantsBufferNextSlot = 0;
 
+    g_initFailureContext = EGL_NO_CONTEXT;
+    g_initFailureCount = 0;
+    g_initRetryAfterNs = 0;
     g_initializedContext = initContext;
     g_initialized = true;
     logger->Info("[FSR] Program objects created in EGL context %p (EASU=%u RCAS=%u)",
@@ -513,7 +561,7 @@ bool FSR_RunSelfTest()
         fboStatus == GL_FRAMEBUFFER_COMPLETE && setupError == GL_NO_ERROR)
     {
         failStage = "FSR_Process";
-        while (glGetError() != GL_NO_ERROR) {}
+        (void)DrainGlErrorsBounded();
         processOk = FSR_Process(source, inW, inH, framebuffer, outW, outH);
         snprintf(processDetail, sizeof(processDetail), "%s", FSR_GetLastError());
 
@@ -836,7 +884,10 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
             firstPipelineError = e;
             snprintf(firstPipelineStage, sizeof(firstPipelineStage), "%s", stage);
         }
-        while (glGetError() != GL_NO_ERROR) {}
+        if (DrainGlErrorsBounded() == 32 && firstPipelineError == GL_NO_ERROR) {
+            firstPipelineError = GL_INVALID_OPERATION;
+            snprintf(firstPipelineStage, sizeof(firstPipelineStage), "GL error drain limit");
+        }
     };
 
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
