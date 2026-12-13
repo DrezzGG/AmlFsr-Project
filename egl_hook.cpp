@@ -29,7 +29,16 @@ void BeginDiagnosticSession()
         return;
     }
     const time_t now = time(NULL);
+    const time_t wibEpoch = now + 7 * 60 * 60;
+    struct tm utcTime = {}, wibTime = {};
+    char utcText[32] = {}, wibText[32] = {};
+    if (gmtime_r(&now, &utcTime))
+        strftime(utcText, sizeof(utcText), "%Y-%m-%d %H:%M:%S", &utcTime);
+    if (gmtime_r(&wibEpoch, &wibTime))
+        strftime(wibText, sizeof(wibText), "%Y-%m-%d %H:%M:%S", &wibTime);
     fprintf(file, "[AML FSR Diagnostic Session]\n");
+    fprintf(file, "Started UTC: %s\n", utcText[0] ? utcText : "UNAVAILABLE");
+    fprintf(file, "Started WIB (UTC+7): %s\n", wibText[0] ? wibText : "UNAVAILABLE");
     fprintf(file, "Started Unix time: %lld\n", (long long)now);
     fprintf(file, "Each file now contains one plugin-load session only.\n");
     const bool flushOk = fflush(file) == 0;
