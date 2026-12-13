@@ -224,6 +224,34 @@ static thread_local unsigned int g_lastPresentedTriangleStripDrawCalls = 0;
 static thread_local unsigned long long g_lastPresentedTriangleStripVertices = 0;
 static thread_local unsigned int g_lastPresentedTriangleFanDrawCalls = 0;
 static thread_local unsigned long long g_lastPresentedTriangleFanVertices = 0;
+// Full primitive-mode histogram. The previous gate only counted large GL_TRIANGLES
+// batches, which can hide real geometry submitted as strips, fans, lines, or points.
+static const unsigned int kPrimitiveModeCount = 8;
+static const GLenum g_primitiveModes[kPrimitiveModeCount] = {
+    GL_POINTS, GL_LINES, GL_LINE_LOOP, GL_LINE_STRIP,
+    GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, 0
+};
+static const char* g_primitiveModeNames[kPrimitiveModeCount] = {
+    "POINTS", "LINES", "LINE_LOOP", "LINE_STRIP",
+    "TRIANGLES", "TRIANGLE_STRIP", "TRIANGLE_FAN", "OTHER"
+};
+static thread_local unsigned int g_presentModeDraws[kPrimitiveModeCount] = {};
+static thread_local unsigned long long g_presentModeVertices[kPrimitiveModeCount] = {};
+static thread_local unsigned int g_lastPresentedModeDraws[kPrimitiveModeCount] = {};
+static thread_local unsigned long long g_lastPresentedModeVertices[kPrimitiveModeCount] = {};
+static thread_local unsigned long long g_totalModeDraws[kPrimitiveModeCount] = {};
+static thread_local unsigned long long g_totalModeVertices[kPrimitiveModeCount] = {};
+static void RecordPrimitiveModeForPresent(GLenum mode, GLsizei count)
+{
+    unsigned int index = kPrimitiveModeCount - 1;
+    for (unsigned int i = 0; i < kPrimitiveModeCount - 1; ++i) {
+        if (g_primitiveModes[i] == mode) { index = i; break; }
+    }
+    ++g_presentModeDraws[index];
+    g_presentModeVertices[index] += count > 0 ? (unsigned int)count : 0u;
+    ++g_totalModeDraws[index];
+    g_totalModeVertices[index] += count > 0 ? (unsigned int)count : 0u;
+}
 static volatile unsigned int g_gameplayGateEligibleFrames = 0;
 static volatile unsigned int g_gameplayGateRejectedFrames = 0;
 static volatile unsigned int g_sceneRedirectPresentLimitSkips = 0;
@@ -691,6 +719,12 @@ void SceneResolutionRedirectOnSuccessfulPresent()
     g_lastPresentedTriangleStripVertices = g_presentTriangleStripVertices;
     g_lastPresentedTriangleFanDrawCalls = g_presentTriangleFanDrawCalls;
     g_lastPresentedTriangleFanVertices = g_presentTriangleFanVertices;
+    for (unsigned int i = 0; i < kPrimitiveModeCount; ++i) {
+        g_lastPresentedModeDraws[i] = g_presentModeDraws[i];
+        g_lastPresentedModeVertices[i] = g_presentModeVertices[i];
+        g_presentModeDraws[i] = 0;
+        g_presentModeVertices[i] = 0;
+    }
     g_presentDrawCalls = 0;
     g_presentTriangleDrawCalls = 0;
     g_presentTriangleVertices = 0;
@@ -1798,6 +1832,7 @@ SDECL_HOOK(void, GlDrawArrays, GLenum mode, GLint first, GLsizei count)
 {
     if (g_sceneInternalGl) { GlDrawArrays(mode, first, count); return; }
     ++g_presentDrawCalls;
+    RecordPrimitiveModeForPresent(mode, count);
     if (mode == GL_TRIANGLES && count >= 24) {
         ++g_presentTriangleDrawCalls;
         g_presentTriangleVertices += (unsigned int)count;
@@ -1820,6 +1855,7 @@ SDECL_HOOK(void, GlDrawElements, GLenum mode, GLsizei count, GLenum type, const 
 {
     if (g_sceneInternalGl) { GlDrawElements(mode, count, type, indices); return; }
     ++g_presentDrawCalls;
+    RecordPrimitiveModeForPresent(mode, count);
     if (mode == GL_TRIANGLES && count >= 24) {
         ++g_presentTriangleDrawCalls;
         g_presentTriangleVertices += (unsigned int)count;
@@ -3006,6 +3042,14 @@ void AppendRenderTraceDiagnostic()
     fprintf(f,"Primitive telemetry (not used to enable redirect): TRIANGLE_STRIP draws=%u vertices=%llu; TRIANGLE_FAN draws=%u vertices=%llu\n",
         g_lastPresentedTriangleStripDrawCalls, g_lastPresentedTriangleStripVertices,
         g_lastPresentedTriangleFanDrawCalls, g_lastPresentedTriangleFanVertices);
+    fprintf(f,"Primitive mode histogram for last presented frame (mode: draws, vertices):\n");
+    for (unsigned int i = 0; i < kPrimitiveModeCount; ++i)
+        fprintf(f,"  %s: %u draws, %llu vertices\n", g_primitiveModeNames[i],
+            g_lastPresentedModeDraws[i], g_lastPresentedModeVertices[i]);
+    fprintf(f,"Primitive mode totals across capture (mode: draws, vertices):\n");
+    for (unsigned int i = 0; i < kPrimitiveModeCount; ++i)
+        fprintf(f,"  %s: %llu draws, %llu vertices\n", g_primitiveModeNames[i],
+            g_totalModeDraws[i], g_totalModeVertices[i]);
     fprintf(f,"[Verified Default Backbuffer Redirect Trigger]\n");
     fprintf(f,"callsite=libGTASA.so+0x1D0FAF checks=%u matches=%u begin-attempts=%u begin-success=%u rejected=%u\n",
         __atomic_load_n(&g_defaultBackbufferBindChecks, __ATOMIC_RELAXED),
