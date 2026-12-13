@@ -633,6 +633,35 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     return true;
 }
 
+static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame)
+{
+    char path[1200] = {};
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path)))
+        return;
+
+    FILE* file = fopen(path, "a");
+    if (!file)
+        return;
+
+    const char* error = FSR_GetLastError();
+    fprintf(file, "\n[FSR Scene Processing Failure]\n");
+    fprintf(file, "EGL context=%p surface=%p current-context=%p\n",
+        (void*)frame.context, (void*)frame.surface, (void*)eglGetCurrentContext());
+    fprintf(file, "Destination FBO=%d private FBO=%u source texture=%u\n",
+        frame.drawFbo, g_sceneTargetFbo, g_sceneTargetTexture);
+    fprintf(file, "Input=%dx%d output=%dx%d\n",
+        frame.lowWidth, frame.lowHeight, frame.width, frame.height);
+    fprintf(file, "Private-target draws=%u vertices=%llu clears=%u\n",
+        __atomic_load_n(&g_sceneRedirectDrawCalls, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectDrawVertices, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectClearCalls, __ATOMIC_RELAXED));
+    fprintf(file, "FSR_GetLastError: %s\n",
+        (error && error[0]) ? error : "no error detail supplied");
+    fprintf(file, "Fallback: linear color blit attempted\n");
+    fflush(file);
+    fclose(file);
+}
+
 static void EndSceneResolutionRedirect()
 {
     SceneRedirectFrame& frame = g_sceneFrame;
@@ -700,6 +729,9 @@ static void EndSceneResolutionRedirect()
         __sync_fetch_and_add(&g_sceneRedirectFsrCompleted, 1u);
     } else {
         __sync_fetch_and_add(&g_sceneRedirectFsrFailed, 1u);
+        // Preserve the exact compute/pipeline error before fallback GL work can
+        // change driver error state or any later operation updates FSR's message.
+        AppendSceneFsrFailureDiagnostic(frame);
         // Preserve a visible frame if EASU/RCAS fails after scene rendering.
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_sceneTargetFbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
@@ -3505,6 +3537,14 @@ bool AppendRenderTraceDiagnostic()
         (void*)g_altBackTargetAfterFlush, (void*)g_altBackTargetAfterSwap,
         (void*)ReadAltBackTargetGlobal());
     fprintf(f,"\n[Scene Resolution Redirect Runtime Counters]\n");
+    fprintf(f,"Redirect active at snapshot=%s\n", g_sceneFrame.active ? "YES" : "NO");
+    if (g_sceneFrame.active) {
+        fprintf(f,"Pending scene: context=%p surface=%p destination FBO=%d source texture=%u private FBO=%u input=%dx%d output=%dx%d\n",
+            (void*)g_sceneFrame.context, (void*)g_sceneFrame.surface,
+            g_sceneFrame.drawFbo, g_sceneTargetTexture, g_sceneTargetFbo,
+            g_sceneFrame.lowWidth, g_sceneFrame.lowHeight,
+            g_sceneFrame.width, g_sceneFrame.height);
+    }
     fprintf(f,"RenderWare redirect attempts=%u activated=%u FSR completed=%u FSR failed=%u linear fallback attempts=%u\n",
         __atomic_load_n(&g_sceneRedirectAttempts, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectActivated, __ATOMIC_RELAXED),
