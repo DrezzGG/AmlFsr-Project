@@ -3159,23 +3159,23 @@ void AppendRenderTraceDiagnostic()
         g_sceneTargetFbo, g_sceneTargetTexture, g_sceneTargetDepthStencil,
         g_sceneTargetWidth, g_sceneTargetHeight, g_sceneTargetLowWidth, g_sceneTargetLowHeight);
 
-    fprintf(f,"\\n[Scene-to-present FSR Correlation]\\n");
+    fprintf(f,"\n[Scene-to-present FSR Correlation]\n");
     if (__atomic_load_n(&g_scenePresentSnapshotValid, __ATOMIC_ACQUIRE)) {
         const GLint sceneDestination = __atomic_load_n(&g_sceneLastCompletedDestinationFbo, __ATOMIC_RELAXED);
         const GLint presentDraw = __atomic_load_n(&g_scenePresentDrawFbo, __ATOMIC_RELAXED);
         const GLint presentRead = __atomic_load_n(&g_scenePresentReadFbo, __ATOMIC_RELAXED);
-        fprintf(f,"Scene destination FBO=%d private low-res FBO=%u FSR=%s\\n",
+        fprintf(f,"Scene destination FBO=%d private low-res FBO=%u FSR=%s\n",
             sceneDestination,
             __atomic_load_n(&g_sceneLastCompletedPrivateFbo, __ATOMIC_RELAXED),
             __atomic_load_n(&g_sceneLastCompletedFsrOk, __ATOMIC_RELAXED) ? "OK" : "FALLBACK");
-        fprintf(f,"Scene size=%dx%d low=%dx%d | present-bound draw=%d read=%d | destination-matches-present=%s\\n",
+        fprintf(f,"Scene size=%dx%d low=%dx%d | present-bound draw=%d read=%d | destination-matches-present=%s\n",
             __atomic_load_n(&g_sceneLastCompletedWidth, __ATOMIC_RELAXED),
             __atomic_load_n(&g_sceneLastCompletedHeight, __ATOMIC_RELAXED),
             __atomic_load_n(&g_sceneLastCompletedLowWidth, __ATOMIC_RELAXED),
             __atomic_load_n(&g_sceneLastCompletedLowHeight, __ATOMIC_RELAXED),
             presentDraw, presentRead, sceneDestination == presentDraw ? "YES" : "NO");
     } else {
-        fprintf(f,"No successful-present framebuffer snapshot captured after FSR completion.\\n");
+        fprintf(f,"No successful-present framebuffer snapshot captured after FSR completion.\n");
     }
 
     fprintf(f,"\\n[Native Main Frame Boundaries - GTA SA 2.00]\n");
