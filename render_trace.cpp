@@ -292,6 +292,12 @@ static EGLContext g_sceneCandidateContext = EGL_NO_CONTEXT;
 // Bind-time dimensions travel with the verified candidate snapshot. The
 // resolver runs at a present boundary and must not depend on RenderQueue TLS.
 static int g_sceneCandidateWidth = 0, g_sceneCandidateHeight = 0;
+// FBO names are context-local. These counters record when deletion invalidates
+// either the reusable RenderWare candidate or the frozen in-flight scene snapshot.
+static volatile unsigned int g_sceneCandidateDeleteInvalidations = 0;
+static volatile unsigned int g_sceneFrameDeleteInvalidations = 0;
+static volatile unsigned int g_sceneCandidateLastDeletedFbo = 0;
+static volatile uintptr_t g_sceneCandidateLastDeleteContext = 0;
 static int g_sceneTargetWidth = 0, g_sceneTargetHeight = 0;
 static int g_sceneTargetLowWidth = 0, g_sceneTargetLowHeight = 0;
 static bool g_sceneRedirectLogged = false;
@@ -2733,14 +2739,21 @@ SDECL_HOOK(void, GlGenFramebuffers, GLsizei count, GLuint* framebuffers)
 
 SDECL_HOOK(void, GlDeleteFramebuffers, GLsizei count, const GLuint* framebuffers)
 {
-    if (!g_captureRenderDiagnostics) { GlDeleteFramebuffers(count, framebuffers); return; }
-    const uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    // Lifecycle invalidation must remain active after diagnostic capture is
+    // disabled; otherwise a stale FBO name can survive in the redirect snapshot.
+    const bool captureDiagnostics = g_captureRenderDiagnostics;
     const uintptr_t context = (uintptr_t)eglGetCurrentContext();
-    const unsigned int tid = (unsigned int)syscall(SYS_gettid);
-    const unsigned long long timestampNs = GetMonotonicTimestampNs();
-    if (framebuffers && count > 0) {
+    const uintptr_t caller = captureDiagnostics
+        ? (uintptr_t)__builtin_return_address(0) : 0;
+    const unsigned int tid = captureDiagnostics
+        ? (unsigned int)syscall(SYS_gettid) : 0;
+    const unsigned long long timestampNs = captureDiagnostics
+        ? GetMonotonicTimestampNs() : 0;
+
+    if (captureDiagnostics && framebuffers && count > 0) {
         for (GLsizei n = 0; n < count; ++n) {
-            const unsigned int slot = __atomic_fetch_add(&g_framebufferDeleteEventHead, 1u, __ATOMIC_RELAXED) % 64u;
+            const unsigned int slot = __atomic_fetch_add(
+                &g_framebufferDeleteEventHead, 1u, __ATOMIC_RELAXED) % 64u;
             FramebufferDeleteEvent& event = g_framebufferDeleteEvents[slot];
             event.id = framebuffers[n];
             event.caller = caller;
@@ -2750,10 +2763,50 @@ SDECL_HOOK(void, GlDeleteFramebuffers, GLsizei count, const GLuint* framebuffers
             __atomic_fetch_add(&g_framebufferDeleteEventCount, 1u, __ATOMIC_RELAXED);
         }
     }
+
     GlDeleteFramebuffers(count, framebuffers);
     if (!framebuffers || count <= 0) return;
+
+    const EGLContext deletingContext = (EGLContext)context;
     for (GLsizei n = 0; n < count; ++n) {
         const GLuint id = framebuffers[n];
+        if (!id) continue;
+
+        // FBO names are context-local: never invalidate a candidate belonging
+        // to another EGL context that happens to use the same numeric name.
+        if (g_sceneCandidateContext == deletingContext &&
+            g_sceneCandidateFbo == id) {
+            g_sceneCandidateRwTarget = 0;
+            g_sceneCandidateFbo = 0;
+            g_sceneCandidateContext = EGL_NO_CONTEXT;
+            g_sceneCandidateWidth = g_sceneCandidateHeight = 0;
+            __sync_fetch_and_add(&g_sceneCandidateDeleteInvalidations, 1u);
+            __atomic_store_n(&g_sceneCandidateLastDeletedFbo, id, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_sceneCandidateLastDeleteContext, context, __ATOMIC_RELAXED);
+            logger->Info("[AML FSR] FBO lifecycle: invalidated deleted RenderWare candidate FBO=%u context=%p",
+                id, (void*)context);
+        }
+
+        // The current scene owns a frozen copy of the candidate. Clear that
+        // copy too, so the present-boundary resolver cannot reuse a deleted ID
+        // even if the driver later recycles the same numeric name.
+        if (g_sceneFrame.context == deletingContext &&
+            g_sceneFrame.capturedCandidateContext == deletingContext &&
+            g_sceneFrame.capturedCandidateFbo == id) {
+            g_sceneFrame.capturedRwTarget = 0;
+            g_sceneFrame.capturedCandidateFbo = 0;
+            g_sceneFrame.capturedCandidateContext = EGL_NO_CONTEXT;
+            g_sceneFrame.capturedCandidateWidth = 0;
+            g_sceneFrame.capturedCandidateHeight = 0;
+            g_sceneFrame.destinationRetargeted = false;
+            snprintf(g_sceneFrame.destinationResolveReason,
+                sizeof(g_sceneFrame.destinationResolveReason),
+                "candidate invalidated: FBO=%u deleted before present", id);
+            __sync_fetch_and_add(&g_sceneFrameDeleteInvalidations, 1u);
+            logger->Info("[AML FSR] FBO lifecycle: invalidated in-flight scene snapshot FBO=%u context=%p; native destination fallback retained",
+                id, (void*)context);
+        }
+
         for (unsigned int i = 0; i < 128; ++i) {
             if (g_framebuffers[i].used && g_framebuffers[i].id == id)
                 memset(&g_framebuffers[i], 0, sizeof(g_framebuffers[i]));
@@ -3632,6 +3685,13 @@ bool AppendRenderTraceDiagnostic()
         g_defaultBackbufferLastSurfaceWidth, g_defaultBackbufferLastSurfaceHeight);
     fprintf(f,"Selected RenderWare candidate: object=%p FBO=%u context=%p\n",
         (void*)g_sceneCandidateRwTarget, g_sceneCandidateFbo, (void*)g_sceneCandidateContext);
+    fprintf(f,"[FBO Lifecycle Guard]\n");
+    fprintf(f,"deleted active candidates invalidated=%u; in-flight snapshots invalidated=%u\n",
+        __atomic_load_n(&g_sceneCandidateDeleteInvalidations, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneFrameDeleteInvalidations, __ATOMIC_RELAXED));
+    fprintf(f,"last deleted candidate FBO=%u context=%p\n",
+        __atomic_load_n(&g_sceneCandidateLastDeletedFbo, __ATOMIC_RELAXED),
+        (void*)__atomic_load_n(&g_sceneCandidateLastDeleteContext, __ATOMIC_RELAXED));
     fprintf(f,"Private scene target: FBO=%u colorTexture=%u depthRenderbuffer=%u size=%dx%d low=%dx%d\n",
         g_sceneTargetFbo, g_sceneTargetTexture, g_sceneTargetDepthStencil,
         g_sceneTargetWidth, g_sceneTargetHeight, g_sceneTargetLowWidth, g_sceneTargetLowHeight);
