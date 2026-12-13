@@ -136,7 +136,8 @@ static void AppendFsrInitializationTiming(EGLContext context,
 
 static void AppendFsrCpuSubmissionTiming(uint64_t frames,
     uint64_t totalNs, uint64_t stateNs, uint64_t easuNs,
-    uint64_t rcasNs, uint64_t presentNs, uint64_t restoreNs)
+    uint64_t rcasNs, uint64_t presentNs, uint64_t restoreNs,
+    uint64_t captureNs, uint64_t textureSetupNs, uint64_t uniformSetupNs)
 {
     if (!frames) return;
     char path[1200] = {};
@@ -151,6 +152,9 @@ static void AppendFsrCpuSubmissionTiming(uint64_t frames,
         (double)totalNs / divisor, (double)stateNs / divisor,
         (double)easuNs / divisor, (double)rcasNs / divisor,
         (double)presentNs / divisor, (double)restoreNs / divisor);
+    fprintf(file, "State setup breakdown ms/frame: capture=%.3f texture-setup=%.3f uniform-buffer=%.3f\n",
+        (double)captureNs / divisor, (double)textureSetupNs / divisor,
+        (double)uniformSetupNs / divisor);
     fprintf(file, "Note: CPU-side submission time only; this is not GPU execution time.\n");
     fflush(file);
     fclose(file);
@@ -703,6 +707,7 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     const uint64_t stateQueryStartNs = FSR_MonotonicNs();
     uint64_t stateQueryEndNs = 0, easuSubmitNs = 0, rcasSubmitNs = 0;
     uint64_t presentSubmitNs = 0, restoreNs = 0;
+    uint64_t stateCaptureNs = 0, textureSetupNs = 0, uniformSetupNs = 0;
     GLenum firstPipelineError = GL_NO_ERROR;
     char firstPipelineStage[80] = {};
     auto CheckPipelineStage = [&](const char* stage) {
@@ -734,6 +739,8 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     glActiveTexture(GL_TEXTURE1);
     glGetIntegerv(GL_SAMPLER_BINDING, &oldSamplerUnit1);
     CheckPipelineStage("capture GL state");
+    stateCaptureNs = FSR_MonotonicNs() - stateQueryStartNs;
+    const uint64_t textureSetupStartNs = FSR_MonotonicNs();
     // The host game may have a sampler object bound to unit 1. Sampler objects
     // override texture parameters, so detach it while FSR samples its inputs.
     glBindSampler(1, 0);
@@ -748,11 +755,14 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     CheckPipelineStage("source texture parameters");
+    textureSetupNs = FSR_MonotonicNs() - textureSetupStartNs;
+    const uint64_t uniformSetupStartNs = FSR_MonotonicNs();
 
     glBindBuffer(GL_UNIFORM_BUFFER, g_constantsBuffer);
     glBufferData(GL_UNIFORM_BUFFER, sizeof(constants), &constants, GL_STREAM_DRAW);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, g_constantsBuffer);
     CheckPipelineStage("uniform buffer setup");
+    uniformSetupNs = FSR_MonotonicNs() - uniformSetupStartNs;
 
     stateQueryEndNs = FSR_MonotonicNs();
     const GLuint groupsX = (GLuint)((outputWidth + 15) / 16);
@@ -894,22 +904,27 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     // CPU submission timings only; GPU execution time is not measured here.
     static uint64_t frames = 0, totalNs = 0, stateNs = 0;
     static uint64_t easuNs = 0, rcasNs = 0, presentNs = 0, restoreTotalNs = 0;
+    static uint64_t captureTotalNs = 0, textureSetupTotalNs = 0, uniformSetupTotalNs = 0;
     const uint64_t processEndNs = FSR_MonotonicNs();
     totalNs += processEndNs >= processStartNs ? processEndNs - processStartNs : 0;
     stateNs += stateQueryEndNs >= stateQueryStartNs ? stateQueryEndNs - stateQueryStartNs : 0;
+    captureTotalNs += stateCaptureNs; textureSetupTotalNs += textureSetupNs;
+    uniformSetupTotalNs += uniformSetupNs;
     easuNs += easuSubmitNs; rcasNs += rcasSubmitNs;
     presentNs += presentSubmitNs; restoreTotalNs += restoreNs;
     ++frames;
     if (frames >= 30) {
         const double divisor = (double)frames * 1000000.0;
         AppendFsrCpuSubmissionTiming(frames, totalNs, stateNs, easuNs,
-            rcasNs, presentNs, restoreTotalNs);
+            rcasNs, presentNs, restoreTotalNs, captureTotalNs,
+            textureSetupTotalNs, uniformSetupTotalNs);
         logger->Info("[FSR PERF CPU-SUBMIT avg ms/frame] total=%.3f state-query/setup=%.3f EASU-submit=%.3f RCAS-submit=%.3f present-submit=%.3f restore=%.3f frames=%llu",
             (double)totalNs/divisor, (double)stateNs/divisor,
             (double)easuNs/divisor, (double)rcasNs/divisor,
             (double)presentNs/divisor, (double)restoreTotalNs/divisor,
             (unsigned long long)frames);
         frames = totalNs = stateNs = easuNs = rcasNs = presentNs = restoreTotalNs = 0;
+        captureTotalNs = textureSetupTotalNs = uniformSetupTotalNs = 0;
     }
     return true;
 }
