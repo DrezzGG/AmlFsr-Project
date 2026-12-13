@@ -1,7 +1,9 @@
 #include "gsr_engine.h"
 #include "gsr_shader_embedded.h"
+#include "gsr_config.h"
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 static GLuint g_gsrProgram = 0;
 static char g_gsrError[1024] = "SGSR1 program not compiled";
@@ -38,8 +40,11 @@ bool GSR_CompileProgram()
 {
     if (g_gsrProgram) return true;
     const char* version = (const char*)glGetString(GL_VERSION);
-    if (!version || !strstr(version, "OpenGL ES 3.")) {
-        snprintf(g_gsrError, sizeof(g_gsrError), "GLES 3.x context required; version=%s", version ? version : "NULL");
+    int major = 0, minor = 0;
+    if (!version || !strstr(version, "OpenGL ES ") ||
+        sscanf(strstr(version, "OpenGL ES ") + 10, "%d.%d", &major, &minor) != 2 ||
+        major < 3 || (major == 3 && minor < 1)) {
+        snprintf(g_gsrError, sizeof(g_gsrError), "GLES 3.1+ context required; version=%s", version ? version : "NULL");
         return false;
     }
 
@@ -80,3 +85,28 @@ void GSR_ShutdownProgram()
 }
 GLuint GSR_GetProgram() { return g_gsrProgram; }
 const char* GSR_GetLastError() { return g_gsrError; }
+
+bool GSR_ApplySettings()
+{
+    if (!g_gsrProgram) {
+        snprintf(g_gsrError, sizeof(g_gsrError), "SGSR1 program is not compiled");
+        return false;
+    }
+    GLint oldProgram = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &oldProgram);
+    glUseProgram(g_gsrProgram);
+    const GLint sharpness = glGetUniformLocation(g_gsrProgram, "uEdgeSharpness");
+    const GLint threshold = glGetUniformLocation(g_gsrProgram, "uEdgeThreshold");
+    if (sharpness >= 0)
+        glUniform1f(sharpness, (float)GetGSREdgeSharpness() / 100.0f);
+    if (threshold >= 0)
+        glUniform1f(threshold, (float)GetGSREdgeThreshold() / 255.0f);
+    glUseProgram((GLuint)oldProgram);
+    GLenum error = glGetError();
+    if (error != GL_NO_ERROR) {
+        snprintf(g_gsrError, sizeof(g_gsrError), "Applying SGSR1 settings failed: GL=0x%x", error);
+        return false;
+    }
+    snprintf(g_gsrError, sizeof(g_gsrError), "OK");
+    return true;
+}
