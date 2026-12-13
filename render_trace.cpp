@@ -17,6 +17,7 @@
 #include "fsr_engine.h"
 
 static unsigned long long GetMonotonicTimestampNs();
+static uintptr_t ReadAltBackTargetGlobal();
 
 static const bool kEnableSceneRedirectForDiagnosticBuild = true; // Enable only the verified non-zero RenderWare scene-target path.
 static const bool kEnableDefaultBackbufferRedirectFallback = false; // FBO-0 is a different composition path; keep it native.
