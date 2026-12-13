@@ -6,6 +6,8 @@
 #include <cstring>
 #include <stdint.h>
 #include <dlfcn.h>
+#include <link.h>
+#include <elf.h>
 #include <EGL/egl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -985,6 +987,22 @@ static volatile uintptr_t g_altBackTargetAfterSet = 0, g_altBackTargetAfterBind 
 static volatile uintptr_t g_altBackTargetAfterFlush = 0, g_altBackTargetAfterSwap = 0;
 static volatile int g_altLastWidth = 0, g_altLastHeight = 0;
 static volatile unsigned int g_altLastNoRenderTarget = 0;
+
+struct AltHookInstallRecord {
+    uintptr_t symbolAddress;
+    uintptr_t pltSlot;
+    uintptr_t pltObserved;
+    bool inlineAttempted;
+    bool inlineInstalled;
+    bool pltAttempted;
+    bool pltInstalled;
+};
+static AltHookInstallRecord g_altSetHook = {};
+static AltHookInstallRecord g_altBindHook = {};
+static AltHookInstallRecord g_altFlushHook = {};
+static AltHookInstallRecord g_altSwapHook = {};
+static AltHookInstallRecord g_altIsHook = {};
+static AltHookInstallRecord g_altDrawingHook = {};
 
 static uintptr_t ReadAltBackTargetGlobal()
 {
@@ -2460,6 +2478,186 @@ static void LogGameSymbol(const char* label, uintptr_t address)
     }
 }
 
+
+struct GamePltLookupRequest {
+    const char* symbolName;
+    uintptr_t expectedAddress;
+    uintptr_t slotAddress;
+    uintptr_t observedAddress;
+};
+
+static bool IsAddressInGameLoadSegment(const struct dl_phdr_info* info,
+    uintptr_t address, size_t length, bool requireWritable)
+{
+    if (!info || !info->dlpi_phdr || length == 0) return false;
+    const uintptr_t base = (uintptr_t)info->dlpi_addr;
+    for (Elf32_Half i = 0; i < info->dlpi_phnum; ++i) {
+        const Elf32_Phdr& phdr = info->dlpi_phdr[i];
+        if (phdr.p_type != PT_LOAD) continue;
+        if (requireWritable && (phdr.p_flags & PF_W) == 0) continue;
+        const uintptr_t start = base + (uintptr_t)phdr.p_vaddr;
+        const uintptr_t end = start + (uintptr_t)phdr.p_memsz;
+        if (address >= start && address <= end &&
+            length <= (size_t)(end - address)) return true;
+    }
+    return false;
+}
+
+static uintptr_t ResolveGameDynamicPointer(const struct dl_phdr_info* info,
+    uintptr_t rawAddress, size_t length)
+{
+    if (IsAddressInGameLoadSegment(info, rawAddress, length, false))
+        return rawAddress;
+    if (!info) return 0;
+    const uintptr_t relocated = (uintptr_t)info->dlpi_addr + rawAddress;
+    return IsAddressInGameLoadSegment(info, relocated, length, false) ?
+        relocated : 0;
+}
+
+static int FindGamePltSlotCallback(struct dl_phdr_info* info, size_t, void* opaque)
+{
+    GamePltLookupRequest* request = (GamePltLookupRequest*)opaque;
+    if (!request || !request->symbolName || !info || !info->dlpi_name ||
+        !strstr(info->dlpi_name, "libGTASA.so")) return 0;
+
+    const Elf32_Phdr* dynamicPhdr = NULL;
+    for (Elf32_Half i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dynamicPhdr = &info->dlpi_phdr[i];
+            break;
+        }
+    }
+    if (!dynamicPhdr || dynamicPhdr->p_memsz < sizeof(Elf32_Dyn)) return 0;
+
+    const uintptr_t dynamicAddress =
+        (uintptr_t)info->dlpi_addr + (uintptr_t)dynamicPhdr->p_vaddr;
+    if (!IsAddressInGameLoadSegment(info, dynamicAddress,
+            dynamicPhdr->p_memsz, false)) return 0;
+
+    uintptr_t rawSymtab = 0, rawStrtab = 0, rawJmprel = 0;
+    size_t pltRelSize = 0, strtabSize = 0, symbolEntrySize = sizeof(Elf32_Sym);
+    Elf32_Sword pltRelType = 0;
+    const size_t dynamicCount = dynamicPhdr->p_memsz / sizeof(Elf32_Dyn);
+    const Elf32_Dyn* dynamic = (const Elf32_Dyn*)dynamicAddress;
+    for (size_t i = 0; i < dynamicCount; ++i) {
+        const Elf32_Dyn& entry = dynamic[i];
+        if (entry.d_tag == DT_NULL) break;
+        switch (entry.d_tag) {
+            case DT_SYMTAB: rawSymtab = (uintptr_t)entry.d_un.d_ptr; break;
+            case DT_STRTAB: rawStrtab = (uintptr_t)entry.d_un.d_ptr; break;
+            case DT_JMPREL: rawJmprel = (uintptr_t)entry.d_un.d_ptr; break;
+            case DT_PLTRELSZ: pltRelSize = (size_t)entry.d_un.d_val; break;
+            case DT_PLTREL: pltRelType = (Elf32_Sword)entry.d_un.d_val; break;
+            case DT_STRSZ: strtabSize = (size_t)entry.d_un.d_val; break;
+            case DT_SYMENT: symbolEntrySize = (size_t)entry.d_un.d_val; break;
+            default: break;
+        }
+    }
+
+    if (!rawSymtab || !rawStrtab || !rawJmprel || !pltRelSize ||
+        !strtabSize || symbolEntrySize != sizeof(Elf32_Sym)) return 0;
+
+    const uintptr_t symtabAddress = ResolveGameDynamicPointer(
+        info, rawSymtab, sizeof(Elf32_Sym));
+    const uintptr_t strtabAddress = ResolveGameDynamicPointer(
+        info, rawStrtab, strtabSize);
+    if (!symtabAddress || !strtabAddress) return 0;
+
+    const uintptr_t base = (uintptr_t)info->dlpi_addr;
+    if (pltRelType == DT_REL) {
+        if (pltRelSize % sizeof(Elf32_Rel) != 0) return 0;
+        const uintptr_t relAddress = ResolveGameDynamicPointer(
+            info, rawJmprel, pltRelSize);
+        if (!relAddress) return 0;
+        const Elf32_Rel* rel = (const Elf32_Rel*)relAddress;
+        const size_t count = pltRelSize / sizeof(Elf32_Rel);
+        for (size_t i = 0; i < count; ++i) {
+            if (ELF32_R_TYPE(rel[i].r_info) != R_ARM_JUMP_SLOT) continue;
+            const size_t symbolIndex = ELF32_R_SYM(rel[i].r_info);
+            const uintptr_t symbolAddress =
+                symtabAddress + symbolIndex * sizeof(Elf32_Sym);
+            if (!IsAddressInGameLoadSegment(info, symbolAddress,
+                    sizeof(Elf32_Sym), false)) continue;
+            const Elf32_Sym* symbol = (const Elf32_Sym*)symbolAddress;
+            if (symbol->st_name >= strtabSize) continue;
+            const char* name = (const char*)(strtabAddress + symbol->st_name);
+            const size_t remaining = strtabSize - symbol->st_name;
+            if (!memchr(name, '\0', remaining) ||
+                strcmp(name, request->symbolName) != 0) continue;
+
+            const uintptr_t slot = base + (uintptr_t)rel[i].r_offset;
+            if (!IsAddressInGameLoadSegment(info, slot, sizeof(uintptr_t), true))
+                continue;
+            const uintptr_t observed = *(volatile uintptr_t*)slot;
+            request->slotAddress = slot;
+            request->observedAddress = observed;
+            if ((observed & ~(uintptr_t)1u) ==
+                (request->expectedAddress & ~(uintptr_t)1u))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static uintptr_t FindValidatedGamePltSlot(const char* symbolName,
+    uintptr_t expectedAddress, uintptr_t* observedAddress)
+{
+    GamePltLookupRequest request = {};
+    request.symbolName = symbolName;
+    request.expectedAddress = expectedAddress;
+    dl_iterate_phdr(FindGamePltSlotCallback, &request);
+    if (observedAddress) *observedAddress = request.observedAddress;
+    return request.slotAddress &&
+        ((request.observedAddress & ~(uintptr_t)1u) ==
+         (expectedAddress & ~(uintptr_t)1u)) ? request.slotAddress : 0;
+}
+
+static const char* AltHookMethodName(const AltHookInstallRecord& record)
+{
+    if (record.inlineInstalled) return "INLINE";
+    if (record.pltInstalled) return "PLT";
+    if (!record.symbolAddress) return "SYMBOL_MISSING";
+    if (record.inlineAttempted || record.pltAttempted) return "FAILED";
+    return "NOT_ATTEMPTED";
+}
+
+static bool InstallAltRenderTargetHook(const char* label, const char* symbolName,
+    uintptr_t symbolAddress, void* hookFunction, void** originalFunction,
+    AltHookInstallRecord* record)
+{
+    if (!record) return false;
+    memset(record, 0, sizeof(*record));
+    record->symbolAddress = symbolAddress;
+    if (!symbolAddress || !aml || !hookFunction || !originalFunction) {
+        logger->Error("[AML FSR] Alt hook %s unavailable: symbol=%p AML=%s",
+            label, (void*)symbolAddress, aml ? "YES" : "NO");
+        return false;
+    }
+
+    record->inlineAttempted = true;
+    record->inlineInstalled = aml->Hook((void*)symbolAddress,
+        hookFunction, originalFunction);
+    if (!record->inlineInstalled) {
+        record->pltAttempted = true;
+        record->pltSlot = FindValidatedGamePltSlot(symbolName,
+            symbolAddress, &record->pltObserved);
+        if (record->pltSlot) {
+            record->pltInstalled = aml->HookPLT((void*)record->pltSlot,
+                hookFunction, originalFunction);
+        }
+    }
+
+    logger->Info("[AML FSR] Alt hook %s: method=%s inline=%s plt=%s symbol=%p slot=%p GOT-before=%p original=%p",
+        label, AltHookMethodName(*record),
+        record->inlineInstalled ? "INSTALLED" : "FAILED",
+        record->pltInstalled ? "INSTALLED" :
+            (record->pltAttempted ? "FAILED/NO-MATCH" : "NOT-TRIED"),
+        (void*)record->symbolAddress, (void*)record->pltSlot,
+        (void*)record->pltObserved, *originalFunction);
+    return record->inlineInstalled || record->pltInstalled;
+}
+
+
 void InstallRenderWareTraceHooks(void* gameHandle)
 {
     if (!gameHandle) {
@@ -2498,12 +2696,24 @@ void InstallRenderWareTraceHooks(void* gameHandle)
     LogGameSymbol("backTarget global", g_altBackTargetGlobal);
     LogGameSymbol("NoRenderTarget global", g_altNoRenderTargetGlobal);
 
-    if (g_altSetSymbolAddress) HOOKSYM(EmuSetAltRenderTarget, gameHandle, altSetSymbol);
-    if (g_altBindSymbolAddress) HOOKSYM(EmuBindAltRenderTarget, gameHandle, altBindSymbol);
-    if (g_altFlushSymbolAddress) HOOKSYM(EmuFlushAltRenderTarget, gameHandle, altFlushSymbol);
-    if (g_altSwapSymbolAddress) HOOKSYM(EmuSwapAltRenderTarget, gameHandle, altSwapSymbol);
-    if (g_altIsSymbolAddress) HOOKSYM(EmuIsAltRenderTarget, gameHandle, altIsSymbol);
-    if (g_altDrawingSymbolAddress) HOOKSYM(EmuIsAltDrawing, gameHandle, altDrawingSymbol);
+    InstallAltRenderTargetHook("emu_SetAltRenderTarget", altSetSymbol,
+        g_altSetSymbolAddress, (void*)&HookOf_EmuSetAltRenderTarget,
+        (void**)&EmuSetAltRenderTarget, &g_altSetHook);
+    InstallAltRenderTargetHook("emu_BindAltRenderTarget", altBindSymbol,
+        g_altBindSymbolAddress, (void*)&HookOf_EmuBindAltRenderTarget,
+        (void**)&EmuBindAltRenderTarget, &g_altBindHook);
+    InstallAltRenderTargetHook("emu_FlushAltRenderTarget", altFlushSymbol,
+        g_altFlushSymbolAddress, (void*)&HookOf_EmuFlushAltRenderTarget,
+        (void**)&EmuFlushAltRenderTarget, &g_altFlushHook);
+    InstallAltRenderTargetHook("emu_SwapAltRenderTarget", altSwapSymbol,
+        g_altSwapSymbolAddress, (void*)&HookOf_EmuSwapAltRenderTarget,
+        (void**)&EmuSwapAltRenderTarget, &g_altSwapHook);
+    InstallAltRenderTargetHook("emu_IsAltRenderTarget", altIsSymbol,
+        g_altIsSymbolAddress, (void*)&HookOf_EmuIsAltRenderTarget,
+        (void**)&EmuIsAltRenderTarget, &g_altIsHook);
+    InstallAltRenderTargetHook("emu_IsAltDrawing", altDrawingSymbol,
+        g_altDrawingSymbolAddress, (void*)&HookOf_EmuIsAltDrawing,
+        (void**)&EmuIsAltDrawing, &g_altDrawingHook);
 
     const char* selectSymbol = "_ZN14RQRenderTarget6SelectEPS_b";
     const char* viewportSymbol = "_ZN14RQRenderTarget8ViewportEiijj";
@@ -2704,12 +2914,46 @@ void AppendRenderTraceDiagnostic()
         g_sceneTargetFbo, g_sceneTargetTexture, g_sceneTargetDepthStencil,
         g_sceneTargetWidth, g_sceneTargetHeight, g_sceneTargetLowWidth, g_sceneTargetLowHeight);
     fprintf(f,"\n[Native GTA SA Alternate Render Target]\n");
-    fprintf(f,"Hooks: Set=%s Bind=%s Flush=%s Swap=%s IsAlt=%s IsDrawing=%s backTargetGlobal=%s NoRenderTargetGlobal=%s\n",
+    fprintf(f,"Symbols: Set=%s Bind=%s Flush=%s Swap=%s IsAlt=%s IsDrawing=%s backTargetGlobal=%s NoRenderTargetGlobal=%s\n",
         g_altSetSymbolAddress ? "YES" : "NO", g_altBindSymbolAddress ? "YES" : "NO",
         g_altFlushSymbolAddress ? "YES" : "NO", g_altSwapSymbolAddress ? "YES" : "NO",
         g_altIsSymbolAddress ? "YES" : "NO", g_altDrawingSymbolAddress ? "YES" : "NO",
         g_altBackTargetGlobal ? "YES" : "NO",
         g_altNoRenderTargetGlobal ? "YES" : "NO");
+    fprintf(f,"Hook install method: Set=%s Bind=%s Flush=%s Swap=%s IsAlt=%s IsDrawing=%s\n",
+        AltHookMethodName(g_altSetHook), AltHookMethodName(g_altBindHook),
+        AltHookMethodName(g_altFlushHook), AltHookMethodName(g_altSwapHook),
+        AltHookMethodName(g_altIsHook), AltHookMethodName(g_altDrawingHook));
+    fprintf(f,"Set hook: inline=%s PLT=%s symbol=%p slot=%p GOT-before=%p original=%p\n",
+        g_altSetHook.inlineInstalled ? "YES" : "NO",
+        g_altSetHook.pltInstalled ? "YES" : "NO",
+        (void*)g_altSetHook.symbolAddress, (void*)g_altSetHook.pltSlot,
+        (void*)g_altSetHook.pltObserved, (void*)EmuSetAltRenderTarget);
+    fprintf(f,"Bind hook: inline=%s PLT=%s symbol=%p slot=%p GOT-before=%p original=%p\n",
+        g_altBindHook.inlineInstalled ? "YES" : "NO",
+        g_altBindHook.pltInstalled ? "YES" : "NO",
+        (void*)g_altBindHook.symbolAddress, (void*)g_altBindHook.pltSlot,
+        (void*)g_altBindHook.pltObserved, (void*)EmuBindAltRenderTarget);
+    fprintf(f,"Flush hook: inline=%s PLT=%s symbol=%p slot=%p GOT-before=%p original=%p\n",
+        g_altFlushHook.inlineInstalled ? "YES" : "NO",
+        g_altFlushHook.pltInstalled ? "YES" : "NO",
+        (void*)g_altFlushHook.symbolAddress, (void*)g_altFlushHook.pltSlot,
+        (void*)g_altFlushHook.pltObserved, (void*)EmuFlushAltRenderTarget);
+    fprintf(f,"Swap hook: inline=%s PLT=%s symbol=%p slot=%p GOT-before=%p original=%p\n",
+        g_altSwapHook.inlineInstalled ? "YES" : "NO",
+        g_altSwapHook.pltInstalled ? "YES" : "NO",
+        (void*)g_altSwapHook.symbolAddress, (void*)g_altSwapHook.pltSlot,
+        (void*)g_altSwapHook.pltObserved, (void*)EmuSwapAltRenderTarget);
+    fprintf(f,"IsAlt hook: inline=%s PLT=%s symbol=%p slot=%p GOT-before=%p original=%p\n",
+        g_altIsHook.inlineInstalled ? "YES" : "NO",
+        g_altIsHook.pltInstalled ? "YES" : "NO",
+        (void*)g_altIsHook.symbolAddress, (void*)g_altIsHook.pltSlot,
+        (void*)g_altIsHook.pltObserved, (void*)EmuIsAltRenderTarget);
+    fprintf(f,"IsDrawing hook: inline=%s PLT=%s symbol=%p slot=%p GOT-before=%p original=%p\n",
+        g_altDrawingHook.inlineInstalled ? "YES" : "NO",
+        g_altDrawingHook.pltInstalled ? "YES" : "NO",
+        (void*)g_altDrawingHook.symbolAddress, (void*)g_altDrawingHook.pltSlot,
+        (void*)g_altDrawingHook.pltObserved, (void*)EmuIsAltDrawing);
     fprintf(f,"Calls: Set=%u Bind=%u Flush=%u Swap=%u IsAlt=%u (true=%u false=%u)\n",
         __atomic_load_n(&g_altSetCalls, __ATOMIC_RELAXED),
         __atomic_load_n(&g_altBindCalls, __ATOMIC_RELAXED),
