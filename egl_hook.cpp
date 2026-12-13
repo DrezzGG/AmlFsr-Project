@@ -8,9 +8,36 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <time.h>
 #include "renderer_config.h"
 #include "fsr_engine.h"
 #include "render_trace.h"
+
+// Start each plugin load with a clean diagnostic session. The previous
+// append-only log could contain several launches and make old redirect counters
+// look like results from the current build/device run.
+void BeginDiagnosticSession()
+{
+    char path[1200] = {};
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
+        if (logger) logger->Error("[AML FSR] DIAGNOSTIC_SESSION_PATH_ERROR");
+        return;
+    }
+    FILE* file = fopen(path, "w");
+    if (!file) {
+        if (logger) logger->Error("[AML FSR] DIAGNOSTIC_SESSION_OPEN_ERROR: %s errno=%d", path, errno);
+        return;
+    }
+    const time_t now = time(NULL);
+    fprintf(file, "[AML FSR Diagnostic Session]\n");
+    fprintf(file, "Started Unix time: %lld\n", (long long)now);
+    fprintf(file, "Each file now contains one plugin-load session only.\n");
+    const bool flushOk = fflush(file) == 0;
+    const int closeResult = fclose(file);
+    if (logger && (!flushOk || closeResult != 0))
+        logger->Error("[AML FSR] DIAGNOSTIC_SESSION_WRITE_ERROR: flush=%s close=%d errno=%d",
+            flushOk ? "OK" : "FAILED", closeResult, errno);
+}
 
 static void AppendRuntimeCapabilities(bool computeAttempted, bool computeReady, const char* computeError)
 {
