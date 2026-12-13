@@ -7,3 +7,5 @@ bool GSR_CompileProgram();
 void GSR_ShutdownProgram();
 GLuint GSR_GetProgram();
 const char* GSR_GetLastError();
+// Applies persisted SGSR1 tuning uniforms while preserving the caller GL program binding.
+bool GSR_ApplySettings();
