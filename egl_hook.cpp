@@ -80,9 +80,14 @@ static void AppendRuntimeCapabilities(bool computeAttempted, bool computeReady, 
 
     fprintf(file, "\n[OpenGL ES 3.2 Compute Capability]\n");
     fprintf(file, "GLSL version: %s\n", shading ? shading : "NOT AVAILABLE");
-    fprintf(file, "FSR compute initialization attempted: %s\n", computeAttempted ? "YES" : "NO");
-    fprintf(file, "FSR compute shader initialization: %s\n", computeReady ? "SUCCESS" : (computeAttempted ? "FAILED" : "NOT ATTEMPTED"));
-    if (computeAttempted && !computeReady)
+    fprintf(file, "Context role: bootstrap EGL context; live render context is validated separately\n");
+    fprintf(file, "FSR shader initialization on this context: %s\n",
+        computeReady ? "SUCCESS" : (computeAttempted ? "FAILED" : "DEFERRED"));
+    fprintf(file, "FSR shader initialization for live game rendering: %s\n",
+        computeAttempted ? (computeReady ? "SUCCESS" : "FAILED") : "DEFERRED");
+    if (!computeAttempted && computeError && computeError[0])
+        fprintf(file, "Initialization note: %s\n", computeError);
+    else if (computeAttempted && !computeReady)
         fprintf(file, "FSR initialization error: %s\n", (computeError && computeError[0]) ? computeError : "no error string");
     fprintf(file, "GL_MAX_TEXTURE_SIZE: %d\nGL_MAX_IMAGE_UNITS: %d\n", maxTexture, maxImageUnits);
     fprintf(file, "GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS: %d\n", maxComputeTextureUnits);
