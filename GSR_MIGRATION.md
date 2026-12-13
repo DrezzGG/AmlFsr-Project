@@ -25,3 +25,14 @@ Target device: PowerVR Rogue GE8320, OpenGL ES 3.2. Compatibility and performanc
 5. Add presets and runtime diagnostics after the pass is visually verified.
 
 No performance claim is made before measurement on the target device.
+
+
+## Ported FSR foundations
+
+- AML/SAUtils settings UI pattern, author entry, callbacks, and auto-save behavior.
+- Shared config path resolver and diagnostics/session infrastructure.
+- EGL context lifecycle and RenderWare scene investigation remain shared foundations.
+- GSR has its own config file (`Configs/net.drezzamlgsr.ini`) and a dedicated `GSR Setting` tab.
+- FSR compute shaders and EASU/RCAS processing are not reused by SGSR1.
+
+The settings UI/config is implemented, but Enable/Preset controls are not yet connected to a live scene pass. Do not treat the menu or successful native compilation as proof of active upscaling.
