@@ -20,3 +20,13 @@ CI proves compilation and artifact creation only. Real-device loading duration a
 
 RUNTIME LOG
 After New Game or Load Game completes, AmlFsr-Diagnostic.log will contain "Native GTA Loading Profiler - FastLoading32 event pattern" with stage 1/2/3 durations and streaming totals. This is a source diagnosis, not a fabricated device log.
+
+
+POST-LOAD RENDER CAPTURE SAFETY UPDATE
+Build candidate: ab199f9d19c693f5c12e22d1035431ecce14672c
+1. Render trace collection now waits until the New Game / Load Game after-event marks loading complete, then records the next 240 successful presents. This prevents the one-shot trace from being consumed entirely by the loading phase.
+2. The standalone live-backbuffer blit + FSR probe is no longer executed during normal gameplay. It altered the presentation backbuffer and was not a safe substitute for validating the actual RenderWare scene redirect.
+3. The scene redirect, gameplay complexity gate, EGL lifecycle path, and FSR shader pipeline are otherwise unchanged in this diagnostic candidate.
+
+VALIDATION LIMIT
+This candidate is a safer post-load diagnostic build, not a confirmed fix for the black 3D scene or frozen-frame symptom. CI success will prove compilation and artifact creation only. Device testing is still required to confirm scene motion and pause/resume recovery.
