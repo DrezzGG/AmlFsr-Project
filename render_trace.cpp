@@ -237,6 +237,10 @@ static thread_local bool g_sceneInternalGl = false;
 // commands in the same present remain native so UI/loading passes are not
 // repeatedly downscaled or sent through EASU+RCAS.
 static thread_local bool g_sceneRedirectConsumedForPresent = false;
+// After an EGL draw-surface/context rebind, force one complete native present.
+// This gives GTA a frame to rebuild/refresh the new window backbuffer before
+// the private FSR scene target is allowed to intercept rendering again.
+static thread_local bool g_sceneResumeNativePresentPending = false;
 // Last settings generation consumed by this EGL render thread.
 static thread_local unsigned int g_sceneModeGenerationSeen = 0;
 // Classify the previously completed frame before allowing the default-backbuffer
@@ -291,6 +295,9 @@ static volatile unsigned int g_gameplayGateEligibleFrames = 0;
 static volatile unsigned int g_gameplayGateRejectedFrames = 0;
 static volatile unsigned int g_sceneRedirectPresentLimitSkips = 0;
 static volatile unsigned int g_sceneRedirectPresentResets = 0;
+static volatile unsigned int g_sceneResumeNativeSurfaceTransitions = 0;
+static volatile unsigned int g_sceneResumeNativePresentSkips = 0;
+static volatile unsigned int g_sceneResumeNativePresentReleases = 0;
 // Counts default-target rebinds kept inside the same redirected frame.
 static volatile unsigned int g_sceneRedirectBackbufferRebinds = 0;
 static GLuint g_sceneTargetFbo = 0;
@@ -565,6 +572,12 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     if (g_sceneRedirectActive) { RecordSceneRedirectRejection(kSceneRejectAlreadyActive); return false; }
     if (g_sceneRedirectConsumedForPresent) {
         __sync_fetch_and_add(&g_sceneRedirectPresentLimitSkips, 1u);
+        return false;
+    }
+    // Never send the first frame after a surface/context rebound to the old
+    // private scene target. It must be rendered and successfully presented natively.
+    if (g_sceneResumeNativePresentPending) {
+        __sync_fetch_and_add(&g_sceneResumeNativePresentSkips, 1u);
         return false;
     }
 
@@ -1032,6 +1045,14 @@ void SceneResolutionRedirectOnSuccessfulPresent()
     g_presentTriangleFanVertices = 0;
     g_sceneRedirectConsumedForPresent = false;
     __sync_fetch_and_add(&g_sceneRedirectPresentResets, 1u);
+    // Release the recovery guard only after EGL confirms a complete native
+    // frame reached the replacement surface. Rearm, if possible, for the next frame.
+    if (g_sceneResumeNativePresentPending) {
+        g_sceneResumeNativePresentPending = false;
+        __sync_fetch_and_add(&g_sceneResumeNativePresentReleases, 1u);
+        if (logger)
+            logger->Info("[AML FSR] EGL resume recovery: successful native present observed; FSR redirect may resume on the next frame");
+    }
     // RenderWare keeps its native scene FBO bound across many presents and
     // does not necessarily issue another glBindFramebuffer command. Re-arm
     // the redirect here so every following frame is captured, not only frames
@@ -1192,11 +1213,30 @@ void SceneResolutionRedirectOnEglContextDetaching(EGLContext context)
 void SceneResolutionRedirectOnEglSurfaceTransition(
     EGLContext context, EGLSurface previousSurface, EGLSurface newSurface)
 {
-    if (context == EGL_NO_CONTEXT || previousSurface == newSurface ||
-        eglGetCurrentContext() != context)
+    if (context == EGL_NO_CONTEXT || eglGetCurrentContext() != context)
         return;
+    // The caller invokes this only after a successful EGL binding change. Do
+    // not suppress recovery when the context/read binding changed but the draw
+    // surface handle happens to be reused.
     ResetSceneRedirectLifecycleState(
         context, false, newSurface, "EGL_DRAW_OR_READ_SURFACE_REBOUND");
+    g_sceneResumeNativePresentPending = true;
+    __sync_fetch_and_add(&g_sceneResumeNativeSurfaceTransitions, 1u);
+    if (logger)
+        logger->Info("[AML FSR] EGL surface recovery armed: require one successful native present before redirect reactivation (old=%p new=%p)",
+            (void*)previousSurface, (void*)newSurface);
+    char path[1200] = {};
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
+        FILE* file = fopen(path, "a");
+        if (file) {
+            fprintf(file, "\\n[FSR EGL Native-Present Recovery Armed]\\n");
+            fprintf(file, "Context=%p previous draw surface=%p new draw surface=%p\\n",
+                (void*)context, (void*)previousSurface, (void*)newSurface);
+            fprintf(file, "Action: bypass private scene redirect until one successful native eglSwapBuffers\\n");
+            fflush(file);
+            fclose(file);
+        }
+    }
 }
 
 void SceneResolutionRedirectOnEglContextLost(EGLContext context)
@@ -4131,6 +4171,11 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectRearmRejected, __ATOMIC_RELAXED));
     fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
         __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
+    fprintf(f,"EGL resume native-present guard: surface transitions=%u redirect attempts bypassed=%u successful native-present releases=%u pending=%s\\n",
+        __atomic_load_n(&g_sceneResumeNativeSurfaceTransitions, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneResumeNativePresentSkips, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneResumeNativePresentReleases, __ATOMIC_RELAXED),
+        g_sceneResumeNativePresentPending ? "YES" : "NO");
         __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
     fprintf(f,"Default-target rebinds kept inside active frame=%u (FSR closes only at successful present boundary)\n",
         __atomic_load_n(&g_sceneRedirectBackbufferRebinds, __ATOMIC_RELAXED));
