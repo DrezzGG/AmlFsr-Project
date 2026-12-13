@@ -134,6 +134,28 @@ static void AppendFsrInitializationTiming(EGLContext context,
     fclose(file);
 }
 
+static void AppendFsrCpuSubmissionTiming(uint64_t frames,
+    uint64_t totalNs, uint64_t stateNs, uint64_t easuNs,
+    uint64_t rcasNs, uint64_t presentNs, uint64_t restoreNs)
+{
+    if (!frames) return;
+    char path[1200] = {};
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) return;
+    FILE* file = fopen(path, "a");
+    if (!file) return;
+    const double divisor = (double)frames * 1000000.0;
+    fprintf(file, "\\n[FSR CPU Submission Timing]\\n");
+    fprintf(file, "Successful FSR samples: %llu\\n",
+        (unsigned long long)frames);
+    fprintf(file, "Average CPU submit ms/frame: total=%.3f state-query/setup=%.3f EASU-submit=%.3f RCAS-submit=%.3f present-submit=%.3f restore=%.3f\\n",
+        (double)totalNs / divisor, (double)stateNs / divisor,
+        (double)easuNs / divisor, (double)rcasNs / divisor,
+        (double)presentNs / divisor, (double)restoreNs / divisor);
+    fprintf(file, "Note: CPU-side submission time only; this is not GPU execution time.\\n");
+    fflush(file);
+    fclose(file);
+}
+
 static GLuint CompileComputeProgram(const char* source, const char* label)
 {
     GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
@@ -839,6 +861,8 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     ++frames;
     if (frames >= 30) {
         const double divisor = (double)frames * 1000000.0;
+        AppendFsrCpuSubmissionTiming(frames, totalNs, stateNs, easuNs,
+            rcasNs, presentNs, restoreTotalNs);
         logger->Info("[FSR PERF CPU-SUBMIT avg ms/frame] total=%.3f state-query/setup=%.3f EASU-submit=%.3f RCAS-submit=%.3f present-submit=%.3f restore=%.3f frames=%llu",
             (double)totalNs/divisor, (double)stateNs/divisor,
             (double)easuNs/divisor, (double)rcasNs/divisor,
