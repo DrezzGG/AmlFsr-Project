@@ -12,3 +12,5 @@ void SceneResolutionRedirectOnSuccessfulPresent();
 void RenderTraceOnSwapBegin(EGLDisplay display,EGLSurface surface);
 void RenderTraceOnSwapEnd(bool success);
 void AbandonRenderTraceContext(EGLContext context);
+void ResetSceneResolutionRedirectForEglTransition(EGLContext previousContext,
+    EGLContext currentContext, EGLSurface currentDrawSurface);
