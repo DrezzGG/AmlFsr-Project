@@ -2333,10 +2333,18 @@ SDECL_HOOK(void, RqRenderTargetSelect, void* target, bool force)
 {
     const uintptr_t previousTarget = g_currentRwTarget;
     const uintptr_t previousInProgress = g_rqSelectInProgressTarget;
-    // Finalize the main scene only when RenderWare changes logical targets.
-    // Temporary framebuffer operations inside the same camera pass are allowed
-    // to run natively and the scene redirect resumes when the main target returns.
-    if (g_sceneRedirectActive &&
+    // A non-zero RenderWare scene FBO has a logical-target boundary, so it
+    // can be finalized when RenderWare selects a different target. The
+    // verified FBO-0 fallback has no reliable RenderWare target identity:
+    // transient target selections may occur while the main scene is still
+    // being assembled. Keep that redirect active until the EGL present
+    // boundary, otherwise FSR can upscale an incomplete frame and leave the
+    // remaining scene draws outside the capture.
+    const bool hasRenderWareSceneBoundary =
+        g_sceneRedirectActive &&
+        g_sceneFrame.drawFbo != 0 &&
+        g_sceneCandidateRwTarget != 0;
+    if (hasRenderWareSceneBoundary &&
         (uintptr_t)target != g_sceneCandidateRwTarget &&
         eglGetCurrentContext() == g_sceneFrame.context) {
         EndSceneResolutionRedirect();
