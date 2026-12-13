@@ -211,6 +211,16 @@ static bool g_captureRenderDiagnostics = true;
 // Runtime scene-resolution redirection. The target is scoped to RenderScene(bool)
 // and is deliberately disabled for unsupported surfaces/contexts. A native
 // framebuffer remains the fallback whenever allocation or processing fails.
+struct LiveFramebufferAttachment {
+    GLenum objectType;
+    GLuint object;
+    GLsizei width;
+    GLsizei height;
+    GLenum format;
+};
+static bool QueryLiveFramebufferAttachment(GLenum attachment,
+    LiveFramebufferAttachment* result);
+
 struct SceneRedirectFrame {
     bool active;
     EGLContext context;
@@ -224,6 +234,20 @@ struct SceneRedirectFrame {
     GLuint capturedCandidateFbo;
     EGLContext capturedCandidateContext;
     int capturedCandidateWidth, capturedCandidateHeight;
+    // Preserve the real RenderWare color/depth objects while the native FBO
+    // is known complete. A temporary FBO can reattach these objects if the
+    // game detaches them before the present-bound FSR pass.
+    bool capturedColorAttachmentValid;
+    GLenum capturedColorObjectType;
+    GLuint capturedColorObject;
+    GLsizei capturedColorWidth, capturedColorHeight;
+    GLenum capturedColorFormat;
+    GLenum capturedDepthAttachment;
+    GLenum capturedDepthObjectType;
+    GLuint capturedDepthObject;
+    GLsizei capturedDepthWidth, capturedDepthHeight;
+    GLenum capturedDepthFormat;
+    GLuint recoveryDestinationFbo;
     bool destinationRetargeted;
     char destinationResolveReason[96];
     GLint viewport[4], scissor[4];
@@ -797,6 +821,44 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     frame.capturedCandidateContext = g_sceneCandidateContext;
     frame.capturedCandidateWidth = g_sceneCandidateWidth;
     frame.capturedCandidateHeight = g_sceneCandidateHeight;
+    frame.capturedColorAttachmentValid = false;
+    frame.capturedColorObjectType = GL_NONE;
+    frame.capturedColorObject = 0;
+    frame.capturedColorWidth = frame.capturedColorHeight = 0;
+    frame.capturedColorFormat = GL_NONE;
+    frame.capturedDepthAttachment = GL_DEPTH_ATTACHMENT;
+    frame.capturedDepthObjectType = GL_NONE;
+    frame.capturedDepthObject = 0;
+    frame.capturedDepthWidth = frame.capturedDepthHeight = 0;
+    frame.capturedDepthFormat = GL_NONE;
+    frame.recoveryDestinationFbo = 0;
+    if (frame.capturedDrawFbo > 0) {
+        const bool previousInternalState = g_sceneInternalGl;
+        g_sceneInternalGl = true;
+        LiveFramebufferAttachment colorSnapshot = {};
+        LiveFramebufferAttachment depthSnapshot = {};
+        frame.capturedColorAttachmentValid =
+            QueryLiveFramebufferAttachment(GL_COLOR_ATTACHMENT0, &colorSnapshot);
+        if (frame.capturedColorAttachmentValid) {
+            frame.capturedColorObjectType = colorSnapshot.objectType;
+            frame.capturedColorObject = colorSnapshot.object;
+            frame.capturedColorWidth = colorSnapshot.width;
+            frame.capturedColorHeight = colorSnapshot.height;
+            frame.capturedColorFormat = colorSnapshot.format;
+        }
+        if (!QueryLiveFramebufferAttachment(GL_DEPTH_ATTACHMENT, &depthSnapshot)) {
+            frame.capturedDepthAttachment = GL_DEPTH_STENCIL_ATTACHMENT;
+            (void)QueryLiveFramebufferAttachment(GL_DEPTH_STENCIL_ATTACHMENT, &depthSnapshot);
+        }
+        if (depthSnapshot.objectType != GL_NONE) {
+            frame.capturedDepthObjectType = depthSnapshot.objectType;
+            frame.capturedDepthObject = depthSnapshot.object;
+            frame.capturedDepthWidth = depthSnapshot.width;
+            frame.capturedDepthHeight = depthSnapshot.height;
+            frame.capturedDepthFormat = depthSnapshot.format;
+        }
+        g_sceneInternalGl = previousInternalState;
+    }
     frame.destinationRetargeted = false;
     frame.readFbo = readFbo;
     memcpy(frame.viewport, viewport, sizeof(viewport));
@@ -858,6 +920,18 @@ static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame,
     fprintf(file, "Candidate snapshot: target=%p FBO=%u context=%p size=%dx%d\n",
         (void*)g_sceneCandidateRwTarget, g_sceneCandidateFbo,
         (void*)g_sceneCandidateContext, g_sceneCandidateWidth, g_sceneCandidateHeight);
+    fprintf(file, "Bind-time color attachment: valid=%s type=0x%X object=%u size=%dx%d format=0x%X\n",
+        frame.capturedColorAttachmentValid ? "YES" : "NO",
+        (unsigned int)frame.capturedColorObjectType,
+        (unsigned int)frame.capturedColorObject,
+        frame.capturedColorWidth, frame.capturedColorHeight,
+        (unsigned int)frame.capturedColorFormat);
+    fprintf(file, "Bind-time depth attachment: point=0x%X type=0x%X object=%u size=%dx%d format=0x%X\n",
+        (unsigned int)frame.capturedDepthAttachment,
+        (unsigned int)frame.capturedDepthObjectType,
+        (unsigned int)frame.capturedDepthObject,
+        frame.capturedDepthWidth, frame.capturedDepthHeight,
+        (unsigned int)frame.capturedDepthFormat);
     fprintf(file, "Input=%dx%d output=%dx%d\n",
         frame.lowWidth, frame.lowHeight, frame.width, frame.height);
     fprintf(file, "Private-target draws=%u vertices=%llu clears=%u\n",
@@ -1003,7 +1077,11 @@ static void EndSceneResolutionRedirect()
     __atomic_store_n(&g_sceneLastCompletedFsrOk, fsrPresented ? 1 : 0, __ATOMIC_RELAXED);
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)frame.readFbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.capturedDrawFbo);
+    if (frame.recoveryDestinationFbo) {
+        glDeleteFramebuffers(1, &frame.recoveryDestinationFbo);
+        frame.recoveryDestinationFbo = 0;
+    }
     glViewport(frame.viewport[0], frame.viewport[1],
                frame.viewport[2], frame.viewport[3]);
     glScissor(frame.scissor[0], frame.scissor[1],
@@ -2076,14 +2154,6 @@ static void RecordDrawTarget(GLenum mode, GLsizei count, uintptr_t caller)
         ++g_drawTargetOverflow;
     }
 }
-
-struct LiveFramebufferAttachment {
-    GLenum objectType;
-    GLuint object;
-    GLsizei width;
-    GLsizei height;
-    GLenum format;
-};
 
 // Query the currently-bound framebuffer itself. The old metadata-only test
 // keyed attachments by numeric GL names globally; those names can be reused
@@ -3922,6 +3992,99 @@ static bool ProbeDrawFramebufferStatus(GLuint framebuffer, GLenum* status,
         *restoredBinding == previousDrawFbo;
 }
 
+static GLuint CreateRecoveredSceneDestinationFramebuffer(SceneRedirectFrame& frame)
+{
+    if (!frame.capturedColorAttachmentValid ||
+        !frame.capturedColorObject ||
+        frame.capturedColorWidth != frame.width ||
+        frame.capturedColorHeight != frame.height) {
+        logger->Error("[AML FSR] Attachment recovery unavailable: bind-time color snapshot missing or dimension-mismatched (type=0x%X object=%u size=%dx%d expected=%dx%d)",
+            (unsigned int)frame.capturedColorObjectType,
+            (unsigned int)frame.capturedColorObject,
+            frame.capturedColorWidth, frame.capturedColorHeight,
+            frame.width, frame.height);
+        return 0;
+    }
+
+    const bool colorTextureLive =
+        frame.capturedColorObjectType == GL_TEXTURE &&
+        glIsTexture(frame.capturedColorObject) == GL_TRUE;
+    const bool colorRenderbufferLive =
+        frame.capturedColorObjectType == GL_RENDERBUFFER &&
+        glIsRenderbuffer(frame.capturedColorObject) == GL_TRUE;
+    if (!colorTextureLive && !colorRenderbufferLive) {
+        logger->Error("[AML FSR] Attachment recovery unavailable: original color object is no longer live (type=0x%X object=%u)",
+            (unsigned int)frame.capturedColorObjectType,
+            (unsigned int)frame.capturedColorObject);
+        return 0;
+    }
+
+    GLint oldRead = 0, oldDraw = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDraw);
+    const bool previousInternalState = g_sceneInternalGl;
+    g_sceneInternalGl = true;
+
+    GLuint recoveryFbo = 0;
+    glGenFramebuffers(1, &recoveryFbo);
+    if (recoveryFbo) {
+        glBindFramebuffer(GL_FRAMEBUFFER, recoveryFbo);
+        if (colorTextureLive) {
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D, frame.capturedColorObject, 0);
+        } else {
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                GL_RENDERBUFFER, frame.capturedColorObject);
+        }
+
+        // Depth is optional for the color reconstruction pass. Preserve it
+        // when its original object is still alive and has matching dimensions.
+        const bool depthDimensionsMatch =
+            frame.capturedDepthWidth == frame.width &&
+            frame.capturedDepthHeight == frame.height;
+        if (depthDimensionsMatch &&
+            frame.capturedDepthObjectType == GL_RENDERBUFFER &&
+            glIsRenderbuffer(frame.capturedDepthObject) == GL_TRUE) {
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER,
+                frame.capturedDepthAttachment, GL_RENDERBUFFER,
+                frame.capturedDepthObject);
+        } else if (depthDimensionsMatch &&
+            frame.capturedDepthObjectType == GL_TEXTURE &&
+            glIsTexture(frame.capturedDepthObject) == GL_TRUE) {
+            glFramebufferTexture2D(GL_FRAMEBUFFER,
+                frame.capturedDepthAttachment, GL_TEXTURE_2D,
+                frame.capturedDepthObject, 0);
+        }
+    }
+
+    const GLenum status = recoveryFbo
+        ? glCheckFramebufferStatus(GL_FRAMEBUFFER)
+        : GL_FRAMEBUFFER_UNSUPPORTED;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldRead);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDraw);
+
+    if (!recoveryFbo || status != GL_FRAMEBUFFER_COMPLETE) {
+        if (recoveryFbo) glDeleteFramebuffers(1, &recoveryFbo);
+        g_sceneInternalGl = previousInternalState;
+        logger->Error("[AML FSR] Attachment recovery failed: temporary FBO status=0x%X color type=0x%X object=%u depth type=0x%X object=%u",
+            (unsigned int)status,
+            (unsigned int)frame.capturedColorObjectType,
+            (unsigned int)frame.capturedColorObject,
+            (unsigned int)frame.capturedDepthObjectType,
+            (unsigned int)frame.capturedDepthObject);
+        return 0;
+    }
+
+    g_sceneInternalGl = previousInternalState;
+    logger->Info("[AML FSR] Attachment recovery succeeded: temporary destination FBO=%u reuses color object=%u (type=0x%X) depth object=%u; original FBO=%d",
+        (unsigned int)recoveryFbo,
+        (unsigned int)frame.capturedColorObject,
+        (unsigned int)frame.capturedColorObjectType,
+        (unsigned int)frame.capturedDepthObject,
+        frame.capturedDrawFbo);
+    return recoveryFbo;
+}
+
 static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
 {
     const GLuint original = (GLuint)frame.drawFbo;
@@ -3953,6 +4116,19 @@ static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
                 "captured destination framebuffer is complete");
             return original;
         }
+    }
+
+    // The game's original FBO can remain a live GL name after its attachments
+    // have been detached. Rebuild a short-lived destination around the exact
+    // color object captured while the original FBO was complete.
+    const GLuint recoveredDestination =
+        CreateRecoveredSceneDestinationFramebuffer(frame);
+    if (recoveredDestination) {
+        frame.recoveryDestinationFbo = recoveredDestination;
+        frame.destinationRetargeted = true;
+        snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
+            "recovered from bind-time color attachment snapshot");
+        return recoveredDestination;
     }
 
     // This resolver executes at the present boundary. RenderQueue's selected

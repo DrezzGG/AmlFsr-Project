@@ -68,3 +68,29 @@ Interpretation
   that the resumed scene is being processed by FSR rather than native fallback.
 - CI build success proves compilation and packaging only. Device behavior still
   requires an in-game pause/resume test.
+
+
+Attachment-preserving destination recovery (this revision)
+----------------------------------------------------------
+The render pass now snapshots the original RenderWare color attachment
+(type, object name, dimensions and format) while the source FBO is complete.
+If that FBO later becomes incomplete because its attachments were detached,
+the plugin attempts to construct a temporary complete FBO around the same
+still-live color object. A matching live depth attachment is restored when
+available; color-only recovery is allowed because EASU/RCAS only needs a color
+destination. The temporary wrapper is deleted after the scene pass and the
+game's original draw-FBO binding is restored.
+
+New runtime diagnostics
+-----------------------
+- "Attachment recovery succeeded" means a temporary destination was built
+  around the captured color object and passed GL_FRAMEBUFFER_COMPLETE.
+- "Attachment recovery unavailable/failed" identifies missing snapshots,
+  deleted GL objects, dimensions or FBO completeness failures.
+- On an FSR failure, the diagnostic file now includes the bind-time color and
+  depth attachment object names, formats and dimensions.
+
+This is a guarded recovery attempt, not a claim that the device bug is fixed.
+A successful CI build proves compilation/package output only. The short device
+check must confirm that the 3D world updates and that the recovery path does
+not disturb later RenderWare composition or the HUD.
