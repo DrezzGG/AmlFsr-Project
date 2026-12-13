@@ -125,6 +125,9 @@ static GLint g_presentRedBits = -1, g_presentGreenBits = -1;
 static GLint g_presentBlueBits = -1, g_presentAlphaBits = -1;
 static GLint g_presentDepthBits = -1, g_presentStencilBits = -1;
 static GLenum g_presentGlError = GL_NO_ERROR;
+// Completion text is shown once after the capture is finalized; never issue
+// permanent diagnostic GL clears on every gameplay frame.
+static bool g_diagnosticCompletionOverlayPresented = false;
 static unsigned long long g_lastPresentTimestampNs = 0;
 static unsigned long long g_presentIntervalTotalNs = 0;
 static unsigned long long g_presentIntervalMinNs = 0;
@@ -765,11 +768,16 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
 
     if(captureBoundary)RenderTraceOnSwapBegin(display,surface);
     SceneResolutionRedirectCapturePresentBoundary();
-    // Use the default-framebuffer scissored overlay for this bounded
-    // diagnostic window; avoid private FBO/blit transitions at present time.
-    if (captureBoundary || g_logSaveState == 2 || g_logSaveState == 3)
+    // Progress text is drawn only during the bounded capture. Once the log
+    // completes, show the completion/failure label on one successful present.
+    const bool completionOverlayPending =
+        !captureBoundary && !g_diagnosticCompletionOverlayPresented &&
+        (g_logSaveState == 2 || g_logSaveState == 3);
+    if (captureBoundary || completionOverlayPending)
         DrawDiagnosticStatusOverlay(display, surface);
     EGLBoolean result = EglSwapBuffers(display, surface);
+    if (result == EGL_TRUE && completionOverlayPending)
+        g_diagnosticCompletionOverlayPresented = true;
     if (result == EGL_TRUE) SceneResolutionRedirectOnSuccessfulPresent();
     if (result == EGL_TRUE && captureBoundary) RecordSuccessfulPresentInterval();
     if(captureBoundary)RenderTraceOnSwapEnd(result==EGL_TRUE);
