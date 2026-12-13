@@ -296,6 +296,11 @@ static int g_sceneCandidateWidth = 0, g_sceneCandidateHeight = 0;
 // either the reusable RenderWare candidate or the frozen in-flight scene snapshot.
 static volatile unsigned int g_sceneCandidateDeleteInvalidations = 0;
 static volatile unsigned int g_sceneFrameDeleteInvalidations = 0;
+static volatile unsigned int g_scenePreDeleteFlushAttempts = 0;
+static volatile unsigned int g_scenePreDeleteFlushSuccess = 0;
+static volatile unsigned int g_scenePreDeleteFlushFailed = 0;
+static volatile unsigned int g_scenePreDeleteLastFbo = 0;
+static volatile uintptr_t g_scenePreDeleteLastContext = 0;
 static volatile unsigned int g_sceneCandidateLastDeletedFbo = 0;
 static volatile uintptr_t g_sceneCandidateLastDeleteContext = 0;
 static int g_sceneTargetWidth = 0, g_sceneTargetHeight = 0;
@@ -2764,6 +2769,54 @@ SDECL_HOOK(void, GlDeleteFramebuffers, GLsizei count, const GLuint* framebuffers
         }
     }
 
+    // If the game retires a framebuffer that the current redirected scene still
+    // depends on, finish that scene while the original target is still alive.
+    // This hook is thread-local by design: only act on the active frame owned by
+    // this exact EGL context, and never flush for another context's same FBO name.
+    GLuint preDeleteFrameFbo = 0;
+    const EGLContext deletingContext = (EGLContext)context;
+    if (framebuffers && count > 0 && !g_sceneInternalGl &&
+        g_sceneRedirectActive && g_sceneFrame.active &&
+        context != (uintptr_t)EGL_NO_CONTEXT &&
+        g_sceneFrame.context == deletingContext) {
+        for (GLsizei n = 0; n < count; ++n) {
+            const GLuint id = framebuffers[n];
+            if (id && (id == (GLuint)g_sceneFrame.capturedDrawFbo ||
+                       id == g_sceneFrame.capturedCandidateFbo)) {
+                preDeleteFrameFbo = id;
+                break;
+            }
+        }
+    }
+
+    if (preDeleteFrameFbo) {
+        const unsigned int completedBefore =
+            __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
+        const unsigned int failedBefore =
+            __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED);
+        __sync_fetch_and_add(&g_scenePreDeleteFlushAttempts, 1u);
+        __atomic_store_n(&g_scenePreDeleteLastFbo, preDeleteFrameFbo, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_scenePreDeleteLastContext, context, __ATOMIC_RELAXED);
+        logger->Info("[AML FSR] FBO lifecycle: FBO=%u is being deleted during its active scene; finalizing redirect before native deletion",
+            preDeleteFrameFbo);
+
+        EndSceneResolutionRedirect();
+
+        const unsigned int completedAfter =
+            __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
+        const unsigned int failedAfter =
+            __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED);
+        if (completedAfter > completedBefore) {
+            __sync_fetch_and_add(&g_scenePreDeleteFlushSuccess, 1u);
+            logger->Info("[AML FSR] FBO lifecycle: pre-delete scene finalization succeeded for FBO=%u",
+                preDeleteFrameFbo);
+        } else {
+            __sync_fetch_and_add(&g_scenePreDeleteFlushFailed, 1u);
+            logger->Error("[AML FSR] FBO lifecycle: pre-delete scene finalization did not complete for FBO=%u (FSR failure delta=%u)",
+                preDeleteFrameFbo, failedAfter - failedBefore);
+        }
+    }
+
     GlDeleteFramebuffers(count, framebuffers);
     if (!framebuffers || count <= 0) return;
 
@@ -2790,7 +2843,8 @@ SDECL_HOOK(void, GlDeleteFramebuffers, GLsizei count, const GLuint* framebuffers
         // The current scene owns a frozen copy of the candidate. Clear that
         // copy too, so the present-boundary resolver cannot reuse a deleted ID
         // even if the driver later recycles the same numeric name.
-        if (g_sceneFrame.context == deletingContext &&
+        if (g_sceneFrame.active &&
+            g_sceneFrame.context == deletingContext &&
             g_sceneFrame.capturedCandidateContext == deletingContext &&
             g_sceneFrame.capturedCandidateFbo == id) {
             g_sceneFrame.capturedRwTarget = 0;
@@ -3692,6 +3746,13 @@ bool AppendRenderTraceDiagnostic()
     fprintf(f,"last deleted candidate FBO=%u context=%p\n",
         __atomic_load_n(&g_sceneCandidateLastDeletedFbo, __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_sceneCandidateLastDeleteContext, __ATOMIC_RELAXED));
+    fprintf(f,"[FBO Pre-Delete Frame Boundary]\n");
+    fprintf(f,"attempts=%u succeeded=%u failed=%u last FBO=%u context=%p\n",
+        __atomic_load_n(&g_scenePreDeleteFlushAttempts, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_scenePreDeleteFlushSuccess, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_scenePreDeleteFlushFailed, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_scenePreDeleteLastFbo, __ATOMIC_RELAXED),
+        (void*)__atomic_load_n(&g_scenePreDeleteLastContext, __ATOMIC_RELAXED));
     fprintf(f,"Private scene target: FBO=%u colorTexture=%u depthRenderbuffer=%u size=%dx%d low=%dx%d\n",
         g_sceneTargetFbo, g_sceneTargetTexture, g_sceneTargetDepthStencil,
         g_sceneTargetWidth, g_sceneTargetHeight, g_sceneTargetLowWidth, g_sceneTargetLowHeight);
