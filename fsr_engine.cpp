@@ -670,7 +670,13 @@ void FSR_Shutdown()
 
 void FSR_AbandonContext(EGLContext context)
 {
-    if (context == EGL_NO_CONTEXT || context != g_initializedContext) return;
+    if (context == EGL_NO_CONTEXT) return;
+    if (g_initFailureContext == context) {
+        g_initFailureContext = EGL_NO_CONTEXT;
+        g_initFailureCount = 0;
+        g_initRetryAfterNs = 0;
+    }
+    if (context != g_initializedContext) return;
     logger->Info("[FSR] Abandoning GL objects for destroyed EGL context %p", (void*)context);
     g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
     g_easuProgram = g_rcasProgram = 0;
