@@ -18,8 +18,8 @@
 
 static unsigned long long GetMonotonicTimestampNs();
 
-static const bool kEnableSceneRedirectForDiagnosticBuild = false; // Stability rollback: preserve native scene output until redirected capture is proven complete.
-static const bool kEnableDefaultBackbufferRedirectFallback = true; // Controlled experiment: guarded FBO-0 scene capture at the verified GTA callsite.
+static const bool kEnableSceneRedirectForDiagnosticBuild = true; // Enable only the verified non-zero RenderWare scene-target path.
+static const bool kEnableDefaultBackbufferRedirectFallback = false; // FBO-0 is a different composition path; keep it native.
 
 #ifndef AML_FSR_BUILD_ID
 #define AML_FSR_BUILD_ID "UNKNOWN_BUILD"
@@ -3334,8 +3334,9 @@ bool AppendRenderTraceDiagnostic()
     fprintf(f,"FSR preset: %s (%d)\n", GetFSRPresetName(GetFSRPreset()), GetFSRPreset());
     fprintf(f,"FSR render scale target: %d%%\n", GetFSRScalePercent());
     fprintf(f,"FSR RCAS sharpness: %d%%\n", GetFSRSharpnessPercent());
-    fprintf(f,"Scene redirect: %s (RenderWare target + guarded verified default-backbuffer fallback; present-boundary close)\n",
-        kEnableSceneRedirectForDiagnosticBuild ? "ENABLED" : "DISABLED");
+    fprintf(f,"Scene redirect: %s (RenderWare target only; default-FBO fallback %s; present-boundary close)\n",
+        kEnableSceneRedirectForDiagnosticBuild ? "ENABLED" : "DISABLED",
+        kEnableDefaultBackbufferRedirectFallback ? "ON" : "OFF");
     fprintf(f,"[Gameplay Scene Complexity Gate]\n");
     const unsigned int snapshotTriangleFamilyDraws =
         g_lastPresentedTriangleDrawCalls +
