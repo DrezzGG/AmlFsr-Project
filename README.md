@@ -1,96 +1,151 @@
-# AML FSR Settings
+# AML FSR Project
 
-**An Android Mod Loader (AML) plugin for GTA: San Andreas Android.**
+**An experimental Android Mod Loader (AML) graphics plugin for Grand Theft Auto: San Andreas Android.**
 
-AML FSR Settings is an experimental graphics plugin focused on integrating AMD FidelityFX Super Resolution (FSR) into the Android version of GTA: San Andreas.
+AML FSR Project explores AMD FidelityFX Super Resolution 1 (FSR 1) integration in the game's RenderWare/OpenGL ES rendering path. The goal is to render eligible 3D scene content at a reduced internal resolution, upscale it with EASU, apply RCAS sharpening, and present the processed frame correctly while preserving the game's HUD and interface.
 
-## Project status
+> **Development status:** experimental. A successful compile or shader self-test does not prove that the final in-game frame is being upscaled. Visual correctness and performance must be confirmed on the target device.
 
-**Active development — experimental.**
+## Central goal
 
-The GPU processing pipeline has been tested, including the EASU upscaling and RCAS sharpening stages. Diagnostic logs also show successful RenderWare scene-redirection activations. The final presentation path is not yet proven, and some diagnostic sessions contain OpenGL error 0x502. Visual correctness, compatibility, and performance are not yet guaranteed.
+Deliver a stable, configurable FSR 1 rendering path for GTA San Andreas Android that:
 
-## Current development goals
+1. Captures the intended RenderWare 3D scene target safely.
+2. Processes that scene through FSR EASU upscaling and RCAS sharpening.
+3. Composites the processed scene into the correct final framebuffer.
+4. Preserves HUD, menus, text, and other overlays.
+5. Falls back safely whenever the rendering state is not valid.
 
-- Integrate the FSR EASU and RCAS processing stages.
-- Detect and work with the game's OpenGL ES rendering targets.
-- Redirect eligible scene rendering to a lower-resolution target.
-- Validate that the processed frame reaches the final display output.
-- Improve runtime stability and reduce diagnostic overhead.
-- Provide clear configuration and diagnostic logs.
+## Project progress
 
-## Engineering roadmap
+Progress values below are **engineering estimates**, not test pass rates or claims of finished functionality. They should change only when source checks, CI results, and on-device evidence justify an update.
 
-### Phase 1 — Stabilize the FSR compute pipeline
-- Reproduce and isolate intermittent OpenGL error 0x502 reports.
-- Ensure EASU and RCAS program validation, dispatch, and output checks are consistent.
-- Keep a clear distinction between successful self-tests and actual in-game frame processing.
+| Workstream | Progress | Current meaning |
+|---|---:|---|
+| FSR EASU + RCAS engine | 85% | Engine and shader integration are present; device-wide correctness and final output still need proof. |
+| RenderWare scene target integration | 60% | Scene redirection and framebuffer diagnostics exist; target lifecycle and replacement cases remain under validation. |
+| Final framebuffer presentation | 30% | Destination validation and resolve path are under development; visible in-game output is not yet accepted as complete. |
+| Runtime stability and fallback | 45% | Diagnostics and guarded paths exist; more gameplay and failure-state testing is required. |
+| Configuration and usability | 65% | INI configuration and AML settings integration are present; final UX and compatibility checks remain. |
+| Release readiness | 20% | Packaging, supported-device matrix, and repeatable end-to-end validation remain. |
 
-**Exit criteria:** repeatable EASU + RCAS execution without GL errors on the target device.
+**Overall project estimate: 45%.** This is a planning indicator only. It is not a measured FSR performance gain or a declaration that the project is nearly finished.
 
-### Phase 2 — Complete the required RenderWare scene path
-- Trace the scene render target from RenderWare into the redirected low-resolution framebuffer.
-- Confirm target dimensions, attachments, viewport, and framebuffer state at each transition.
-- Handle rejected or non-eligible framebuffer states safely.
-- Avoid broad RenderWare rewrites; modify only the engine path needed for reliable FSR integration.
+## Current capabilities
 
-**Exit criteria:** the intended 3D scene is consistently rendered into the low-resolution target, with no invalid framebuffer transitions.
+- AMD FidelityFX Super Resolution 1 EASU + RCAS compute-shader integration.
+- OpenGL ES 3.2 rendering path.
+- AML plugin integration and SAUtils settings support.
+- Quality presets: Ultra Quality (85%), Quality (75%), Balanced (67%), and Performance (50%).
+- RCAS sharpness configuration with automatic saving.
+- Runtime and diagnostic logging, including framebuffer and RenderWare target lifecycle tracing in the diagnostic development line.
+- ARM32 build pipeline. ARM64 output is not currently part of the verified diagnostic artifact.
 
-### Phase 3 — Prove final presentation
-- Trace the processed texture from EASU/RCAS output to the final presentation draw.
-- Verify that the presentation framebuffer actually samples the processed result before buffer swap.
-- Check HUD, menus, text, and other overlays for correct placement and clarity.
-- Confirm safe fallback when redirection or processing cannot run.
+## Roadmap
 
-**Exit criteria:** on-device evidence that the displayed frame contains the upscaled scene and that UI composition remains correct.
+### 1. Complete scene capture
+- Track the active RenderWare target and its lifecycle.
+- Validate EGL context/surface, framebuffer completeness, attachments, viewport, and dimensions.
+- Handle target resize, deletion, and replacement without using stale framebuffer IDs.
 
-### Phase 4 — Tune quality, performance, and settings
-- Measure frame time and GPU cost at each preset.
-- Tune render scales and RCAS sharpness for the target PowerVR device.
-- Verify configuration changes and runtime apply/restart behavior.
-- Remove unnecessary diagnostic overhead from release builds.
+**Completion evidence:** repeated gameplay captures show the intended 3D scene entering the FSR source target without invalid framebuffer operations.
 
-**Exit criteria:** stable presets with measured visual and performance behavior.
+### 2. Complete FSR processing
+- Validate EASU input/output dimensions and dispatch state.
+- Validate RCAS output and sharpening configuration.
+- Keep shader self-tests separate from proof of live game-frame processing.
 
-### Phase 5 — Compatibility and release readiness
-- Test clean installation, upgrade, configuration recovery, and failure fallback.
-- Document supported game/AML/Android/GPU combinations.
-- Produce a reproducible release build and publish known limitations.
+**Completion evidence:** repeatable processing of actual scene frames with valid output and no relevant GL errors.
 
-**Exit criteria:** repeatable install and gameplay tests with no critical rendering regressions.
+### 3. Complete final presentation
+- Resolve the upscaled scene to the correct destination framebuffer.
+- Preserve HUD, menus, text, and overlays.
+- Verify frame sequencing through buffer swap.
+- Keep a safe fallback when any precondition fails.
 
-## Compatibility
+**Completion evidence:** the game world visibly renders through FSR while UI composition remains correct during normal gameplay and transitions.
 
-| Component | Target |
+### 4. Optimize and harden
+- Measure frame time and GPU cost on target hardware.
+- Tune render scale and RCAS sharpness based on visual and performance measurements.
+- Test configuration changes, scene transitions, resize, pause, menus, and recovery.
+- Reduce diagnostic overhead in release builds.
+
+**Completion evidence:** repeatable device tests with documented quality/performance trade-offs and no critical regressions.
+
+### 5. Prepare a release
+- Verify clean installation, update, and configuration recovery.
+- Document game version, AML version, Android version, GPU, and supported architectures.
+- Produce reproducible release artifacts and publish known limitations.
+
+**Completion evidence:** repeatable end-to-end installation and gameplay validation on the documented compatibility matrix.
+
+## Compatibility target
+
+| Component | Development target |
 |---|---|
-| Game | GTA: San Andreas for Android |
+| Game | Grand Theft Auto: San Andreas for Android |
 | Mod loader | Android Mod Loader (AML) |
-| Architecture | ARM32 |
-| Graphics API | OpenGL ES 3.x |
-| Build system | Android NDK |
+| Graphics API | OpenGL ES 3.2 |
+| Primary test GPU | PowerVR Rogue GE8320 |
+| Primary test architecture | ARM32 (`armeabi-v7a`) |
+| Build system | Android NDK / ndk-build |
 
-Actual compatibility depends on the device, game build, GPU driver, and AML environment. The project is being developed and tested on specific hardware; other devices may behave differently.
+Compatibility with other game builds, GPUs, drivers, Android versions, and architectures is not guaranteed until tested.
 
-## Configuration and diagnostics
+## Repository layout
 
-The plugin uses an INI configuration file and writes runtime diagnostics to its game files directory. Exact options and paths may change during development. Use the configuration shipped with the matching plugin build.
+```text
+.github/workflows/   CI build workflow
+docs/                Engineering and reverse-engineering notes
+third_party/         Third-party FSR reference/source files
+tools/               Shader embedding and development utilities
+Android.mk           Native build definition
+Application.mk       NDK application configuration
+main.cpp             AML plugin entry point
+egl_hook.cpp         EGL/OpenGL integration
+fsr_engine.*         FSR processing engine
+render_trace.*       RenderWare and framebuffer diagnostics
+renderer_config.*    Runtime configuration
+```
 
-When reporting a problem, include:
-- The plugin build/version.
-- Device model and Android version.
-- GPU and OpenGL ES renderer information.
-- AmlFsr.log and AmlFsr-Diagnostic.log, if generated.
+Some files are present only on the active diagnostic development branch. Check the branch before assuming every listed development component exists on the default branch.
 
-Remove personal information from logs before sharing them publicly.
+## Build and test
 
-## Building
+GitHub Actions builds the native plugin and publishes downloadable artifacts when the workflow succeeds. Use artifacts from the intended branch and run; do not install an artifact solely because its CI job passed.
 
-Builds are produced through the repository's GitHub Actions workflow. Use the artifact generated by a successful workflow run. Do not treat an intermediate or diagnostic build as a stable release.
+Recommended device-test sequence:
+
+1. Install the artifact that matches the intended test build.
+2. Launch GTA San Andreas and verify that the game world, HUD, and menus remain visible.
+3. Play through a short scene and test a menu/scene transition.
+4. Retrieve `AmlFsr.log` and `AmlFsr-Diagnostic.log` from the game's plugin files directory.
+5. Upload the logs with the build number and device details when reporting a problem.
+
+Keep original timestamps and log contents intact. Diagnostic reports display local time in WIB (UTC+7) when available.
+
+## Development and contribution notes
+
+- Keep changes focused and avoid unrelated rewrites of RenderWare or game-owned memory.
+- Do not assume a framebuffer ID or RenderWare target remains valid after deletion or resize.
+- Record evidence before changing runtime behavior.
+- Keep diagnostic instrumentation clearly separated from release behavior.
+- Do not copy implementation code from external reverse-engineering projects without checking version compatibility and license obligations.
+- Preserve source files, build definitions, workflow files, and user-uploaded diagnostic logs during repository cleanup.
+
+## Credits and acknowledgements
+
+- Drezz — project author.
+- Android Mod Loader contributors — plugin framework.
+- SAUtils contributors — settings and utility integration.
+- AMD — FidelityFX Super Resolution 1 technology.
+- Reverse-engineering references are documented separately in `docs/REVERSE_ENGINEERING_REFERENCE.md`.
 
 ## Disclaimer
 
-This is an independent, experimental community project. It is not affiliated with, endorsed by, or supported by Rockstar Games or AMD. FidelityFX is a trademark of Advanced Micro Devices, Inc.
+This is an independent community project. It is not affiliated with, endorsed by, or supported by Rockstar Games or AMD. Grand Theft Auto and Rockstar Games are trademarks of their respective owners. FidelityFX is a trademark of Advanced Micro Devices, Inc.
 
 ## License
 
-See [LICENSE](LICENSE) for the license that applies to this repository.
+See [LICENSE](LICENSE) for the license applicable to this repository. Third-party components may have their own license terms.
