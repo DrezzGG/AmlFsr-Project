@@ -44,7 +44,7 @@ static void AppendRuntimeCapabilities(bool computeAttempted, bool computeReady, 
     char path[1200] = {};
     if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_PATH_ERROR: runtime capabilities"); return; }
     FILE* file = fopen(path, "a");
-    if (!file) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: %s errno=%d", path, errno); return false; }
+    if (!file) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: %s errno=%d", path, errno); return; }
 
     const char* shading = (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION);
     const char* extensions = (const char*)glGetString(GL_EXTENSIONS);
@@ -462,7 +462,7 @@ static bool AppendPresentationBoundaryDiagnostic()
     char path[1200] = {};
     if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_PATH_ERROR: presentation boundary"); return false; }
     FILE* file = fopen(path, "a");
-    if (!file) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: %s errno=%d", path, errno); return; }
+    if (!file) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: %s errno=%d", path, errno); return false; }
     fprintf(file, "\n[Presentation Boundary - before eglSwapBuffers]\n");
     fprintf(file, "EGL surface: %d x %d\n", g_presentSurfaceWidth, g_presentSurfaceHeight);
     fprintf(file, "GL draw FBO: %d | read FBO: %d\n", g_presentDrawFbo, g_presentReadFbo);
