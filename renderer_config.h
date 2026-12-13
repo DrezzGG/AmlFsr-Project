@@ -17,6 +17,7 @@ bool SaveRendererConfig();
 void WriteRendererDiagnostic(const char* stage, const char* version,
     const char* renderer, const char* vendor, bool contextCreated, bool fallback);
 bool IsFSREnabled();
+unsigned int GetFSRModeGeneration();
 bool SetFSREnabled(bool enabled);
 int GetFSRMode();
 bool SetFSRMode(int mode);
