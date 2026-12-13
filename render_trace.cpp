@@ -19,6 +19,16 @@
 static unsigned long long GetMonotonicTimestampNs();
 static uintptr_t ReadAltBackTargetGlobal();
 
+// Never spin indefinitely on a driver that keeps reporting a GL error.
+static unsigned int DrainGlErrorsBounded()
+{
+    unsigned int drained = 0;
+    for (; drained < 32; ++drained) {
+        if (glGetError() == GL_NO_ERROR) break;
+    }
+    return drained;
+}
+
 static const bool kEnableSceneRedirectForDiagnosticBuild = true; // Enable only the verified non-zero RenderWare scene-target path.
 static const bool kEnableDefaultBackbufferRedirectFallback = true; // Guarded fallback: exact GTA backbuffer callsite plus prior-frame gameplay geometry and full-surface EGL checks.
 
@@ -771,7 +781,7 @@ static void EndSceneResolutionRedirect()
             if (!depthCopied) {
                 logger->Error("[AML FSR] Scene depth upscale blit failed: GL=0x%X; color FSR will continue",
                     (unsigned int)depthBlitError);
-                while (glGetError() != GL_NO_ERROR) {}
+                (void)DrainGlErrorsBounded();
             }
         } else {
             logger->Error("[AML FSR] Scene depth blit skipped: read FBO status=0x%X draw FBO status=0x%X",
@@ -883,6 +893,62 @@ void AbandonRenderTraceContext(EGLContext context)
         g_sceneInternalGl = false;
         memset(&g_sceneFrame, 0, sizeof(g_sceneFrame));
     }
+}
+
+// EGL can keep the same context while Android destroys and recreates the
+// window surface during pause/resume. A redirect captured for the old surface
+// must not remain active or keep its per-present gate consumed on the new one.
+void ResetSceneResolutionRedirectForEglTransition(EGLContext previousContext,
+    EGLContext currentContext, EGLSurface currentDrawSurface)
+{
+    const bool contextChanged = previousContext != currentContext;
+    SceneRedirectFrame& frame = g_sceneFrame;
+    const bool frameSurfaceChanged = !contextChanged &&
+        currentContext != EGL_NO_CONTEXT && frame.context == currentContext &&
+        frame.surface != currentDrawSurface;
+    const bool staleFrame = contextChanged || frameSurfaceChanged;
+    const bool discardActive = g_sceneRedirectActive &&
+        (contextChanged || frameSurfaceChanged || currentContext == EGL_NO_CONTEXT);
+
+    if (!staleFrame && !discardActive && !g_sceneRedirectConsumedForPresent)
+        return;
+
+    // On a surface-only transition the GL context is still current, so restore
+    // the captured native framebuffer state before discarding the in-flight
+    // low-resolution target. On a context transition no old GL name is touched.
+    if (discardActive && !contextChanged && currentContext != EGL_NO_CONTEXT &&
+        frame.context == currentContext) {
+        GLuint restoreRead = frame.readFbo > 0 ? (GLuint)frame.readFbo : 0;
+        GLuint restoreDraw = frame.drawFbo > 0 ? (GLuint)frame.drawFbo : 0;
+        if (restoreRead && glIsFramebuffer(restoreRead) != GL_TRUE) restoreRead = 0;
+        if (restoreDraw && glIsFramebuffer(restoreDraw) != GL_TRUE) restoreDraw = 0;
+
+        g_sceneInternalGl = true;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, restoreRead);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, restoreDraw);
+        glViewport(frame.viewport[0], frame.viewport[1],
+            frame.viewport[2], frame.viewport[3]);
+        glScissor(frame.scissor[0], frame.scissor[1],
+            frame.scissor[2], frame.scissor[3]);
+        if (frame.scissorEnabled) glEnable(GL_SCISSOR_TEST);
+        else glDisable(GL_SCISSOR_TEST);
+        g_sceneInternalGl = false;
+    }
+
+    if (discardActive && logger)
+        logger->Info("[AML FSR] EGL_BINDING_TRANSITION_RESET: contextChanged=%s oldSurface=%p newSurface=%p; discarded stale redirect and returned to native rendering",
+            contextChanged ? "YES" : "NO", (void*)frame.surface,
+            (void*)currentDrawSurface);
+
+    if (staleFrame || discardActive) {
+        frame.active = false;
+        g_sceneRedirectActive = false;
+        g_sceneRedirectTargetBound = false;
+        g_sceneInternalGl = false;
+        memset(&frame, 0, sizeof(frame));
+    }
+    // A successful EGL binding transition starts a fresh present window.
+    g_sceneRedirectConsumedForPresent = false;
 }
 
 void DisableRenderTraceCapture()
