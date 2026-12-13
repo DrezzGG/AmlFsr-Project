@@ -16,7 +16,7 @@
 
 // Experimental E2 integration build: enable guarded RenderWare scene redirection.
 // Redirect only a validated matching scene target; all failed checks retain the native framebuffer.
-static const bool kEnableSceneRedirectForDiagnosticBuild = true;
+static const bool kEnableSceneRedirectForDiagnosticBuild = false; // Keep native scene output while locating the real 3D command path.
 
 #ifndef AML_FSR_BUILD_ID
 #define AML_FSR_BUILD_ID "UNKNOWN_BUILD"
@@ -829,6 +829,15 @@ static uintptr_t g_rqSelectInProgressTarget = 0;
 static thread_local uintptr_t g_renderThreadCurrentRwTarget = 0;
 static thread_local bool g_renderThreadTargetKnown = false;
 static volatile unsigned int g_renderThreadTargetSelectCommandCalls = 0;
+static volatile unsigned int g_rqDrawIndexedCommandCalls = 0;
+static volatile unsigned int g_rqDrawNonIndexedCommandCalls = 0;
+static volatile unsigned int g_rqDrawIndexedLastTid = 0, g_rqDrawNonIndexedLastTid = 0;
+static volatile unsigned int g_rqDrawIndexedLastEpoch = 0, g_rqDrawNonIndexedLastEpoch = 0;
+static volatile unsigned int g_rqDrawIndexedPayload[4] = {}, g_rqDrawNonIndexedPayload[4] = {};
+static volatile uintptr_t g_rqDrawIndexedLastCaller = 0, g_rqDrawNonIndexedLastCaller = 0;
+static uintptr_t g_rqDrawIndexedSymbolAddress = 0, g_rqDrawNonIndexedSymbolAddress = 0;
+static bool g_rqDrawIndexedHookAttempted = false, g_rqDrawIndexedHookInstalled = false;
+static bool g_rqDrawNonIndexedHookAttempted = false, g_rqDrawNonIndexedHookInstalled = false;
 static volatile uintptr_t g_renderThreadLastSelectedTarget = 0;
 static uintptr_t g_rqTargetSelectCommandSymbolAddress = 0;
 struct RenderQueueCommandEvent { unsigned int ready, sequence, eventType, frameEpoch, threadId; unsigned long long timestampNs; uintptr_t target, callerOffset, context, surface; char threadName[16]; };
@@ -1807,6 +1816,41 @@ static void SaveRenderTargetSelectContextEvent(uintptr_t selectedTarget,
 // RenderQueue dispatches rqTargetSelect on its dedicated GL thread. The
 // command payload starts with the exact RQRenderTarget pointer, synchronizing
 // target identity with the FBO bind/viewport operations that follow.
+
+static void CaptureRenderQueueDrawPayload(char** queueData, volatile unsigned int* payload,
+    volatile unsigned int* calls, volatile unsigned int* lastTid,
+    volatile unsigned int* lastEpoch, volatile uintptr_t* lastCaller)
+{
+    if (!g_captureRenderDiagnostics) return;
+    if (queueData && *queueData) {
+        for (unsigned int i = 0; i < 4; ++i) {
+            unsigned int word = 0;
+            memcpy(&word, *queueData + i * sizeof(unsigned int), sizeof(unsigned int));
+            __atomic_store_n(&payload[i], word, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(lastTid, (unsigned int)syscall(__NR_gettid), __ATOMIC_RELAXED);
+    __atomic_store_n(lastEpoch, __atomic_load_n(&g_renderFrameEpoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
+    __atomic_store_n(lastCaller, (uintptr_t)__builtin_return_address(0), __ATOMIC_RELAXED);
+    __sync_fetch_and_add(calls, 1u);
+}
+
+SDECL_HOOK(void, RqCommandDrawIndexed, char** queueData)
+{
+    CaptureRenderQueueDrawPayload(queueData, g_rqDrawIndexedPayload,
+        &g_rqDrawIndexedCommandCalls, &g_rqDrawIndexedLastTid,
+        &g_rqDrawIndexedLastEpoch, &g_rqDrawIndexedLastCaller);
+    RqCommandDrawIndexed(queueData);
+}
+
+SDECL_HOOK(void, RqCommandDrawNonIndexed, char** queueData)
+{
+    CaptureRenderQueueDrawPayload(queueData, g_rqDrawNonIndexedPayload,
+        &g_rqDrawNonIndexedCommandCalls, &g_rqDrawNonIndexedLastTid,
+        &g_rqDrawNonIndexedLastEpoch, &g_rqDrawNonIndexedLastCaller);
+    RqCommandDrawNonIndexed(queueData);
+}
+
 SDECL_HOOK(void, RqCommandTargetSelect, char** queueData)
 {
     void* target = NULL;
@@ -2463,6 +2507,28 @@ void InstallRenderWareTraceHooks(void* gameHandle)
     if (selectAddress) { HOOKSYM(RqRenderTargetSelect, gameHandle, selectSymbol); }
     else logger->Error("[AML FSR] RQRenderTarget::Select symbol not found");
 
+    const char* drawIndexedCommandSymbol = "_Z25RQ_Command_rqDrawIndexedRPc";
+    const char* drawNonIndexedCommandSymbol = "_Z28RQ_Command_rqDrawNonIndexedRPc";
+    g_rqDrawIndexedSymbolAddress = aml->GetSym(gameHandle, drawIndexedCommandSymbol);
+    g_rqDrawNonIndexedSymbolAddress = aml->GetSym(gameHandle, drawNonIndexedCommandSymbol);
+    LogGameSymbol("RQ_Command_rqDrawIndexed", g_rqDrawIndexedSymbolAddress);
+    LogGameSymbol("RQ_Command_rqDrawNonIndexed", g_rqDrawNonIndexedSymbolAddress);
+    if (g_rqDrawIndexedSymbolAddress) {
+        g_rqDrawIndexedHookAttempted = true;
+        g_rqDrawIndexedHookInstalled = aml->Hook((void*)g_rqDrawIndexedSymbolAddress,
+            (void*)(&HookOf_RqCommandDrawIndexed), (void**)(&RqCommandDrawIndexed));
+    }
+    if (g_rqDrawNonIndexedSymbolAddress) {
+        g_rqDrawNonIndexedHookAttempted = true;
+        g_rqDrawNonIndexedHookInstalled = aml->Hook((void*)g_rqDrawNonIndexedSymbolAddress,
+            (void*)(&HookOf_RqCommandDrawNonIndexed), (void**)(&RqCommandDrawNonIndexed));
+    }
+    logger->Info("[AML FSR] Draw command hooks: indexed=%s (%p), non-indexed=%s (%p)",
+        g_rqDrawIndexedHookInstalled ? "INSTALLED" : "UNAVAILABLE",
+        (void*)g_rqDrawIndexedSymbolAddress,
+        g_rqDrawNonIndexedHookInstalled ? "INSTALLED" : "UNAVAILABLE",
+        (void*)g_rqDrawNonIndexedSymbolAddress);
+
     const char* targetSelectCommandSymbol = "_Z25RQ_Command_rqTargetSelectRPc";
     uintptr_t targetSelectCommandAddress = aml->GetSym(gameHandle, targetSelectCommandSymbol);
     g_rqTargetSelectCommandSymbolAddress = targetSelectCommandAddress;
@@ -2783,7 +2849,30 @@ void AppendRenderTraceDiagnostic()
         (void*)__atomic_load_n(&g_graphicsThreadExitContext, __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_graphicsThreadExitSurface, __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_graphicsThreadExitCaller, __ATOMIC_RELAXED));
-    fprintf(f,"Command counts by ID (ID/name/count):\n");
+    fprintf(f,"Command counts by ID (ID/name/count):\n");    fprintf(f,"[Native RenderQueue Draw Command Hooks]\\n");
+    fprintf(f,"rqDrawIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\\n",
+        (void*)g_rqDrawIndexedSymbolAddress, g_rqDrawIndexedHookAttempted ? "YES" : "NO",
+        g_rqDrawIndexedHookInstalled ? "YES" : "NO",
+        __atomic_load_n(&g_rqDrawIndexedCommandCalls, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedLastTid, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedLastEpoch, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedPayload[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedPayload[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedPayload[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedPayload[3], __ATOMIC_RELAXED),
+        (void*)__atomic_load_n(&g_rqDrawIndexedLastCaller, __ATOMIC_RELAXED));
+    fprintf(f,"rqDrawNonIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\\n",
+        (void*)g_rqDrawNonIndexedSymbolAddress, g_rqDrawNonIndexedHookAttempted ? "YES" : "NO",
+        g_rqDrawNonIndexedHookInstalled ? "YES" : "NO",
+        __atomic_load_n(&g_rqDrawNonIndexedCommandCalls, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedLastTid, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedLastEpoch, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedPayload[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedPayload[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedPayload[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedPayload[3], __ATOMIC_RELAXED),
+        (void*)__atomic_load_n(&g_rqDrawNonIndexedLastCaller, __ATOMIC_RELAXED));
+
     for (unsigned int id = 0; id < 50; ++id) {
         const unsigned int count = __atomic_load_n(&g_renderQueueCommandCounts[id], __ATOMIC_RELAXED);
         if (count) fprintf(f,"  %u/%s: %u\n", id, GetRenderQueueCommandName(id), count);
