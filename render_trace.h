@@ -12,3 +12,5 @@ void SceneResolutionRedirectOnSuccessfulPresent();
 void RenderTraceOnSwapBegin(EGLDisplay display,EGLSurface surface);
 void RenderTraceOnSwapEnd(bool success);
 void AbandonRenderTraceContext(EGLContext context);
+// Abort an in-flight low-resolution scene when the same EGL context is attached to a different draw surface.
+void SceneResolutionRedirectOnEglSurfaceTransition(EGLContext context, EGLSurface previousSurface, EGLSurface newSurface);

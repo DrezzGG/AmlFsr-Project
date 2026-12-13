@@ -108,7 +108,7 @@ static bool g_contextProbeDone = false;
 static EGLContext g_lastObservedContext = EGL_NO_CONTEXT;
 static EGLContext g_pendingDestroyedContext = EGL_NO_CONTEXT;
 static bool g_renderTraceInstalled = false;
-static const unsigned int kRenderTraceCaptureFrames = 240;
+static const unsigned int kRenderTraceCaptureFrames = 600;
 static unsigned int g_presentedFrames = 0;
 static bool g_traceSnapshotWritten = false;
 static int g_logSaveState = 0;
@@ -585,6 +585,8 @@ SDECL_HOOK(EGLBoolean, EglDestroyContext,
 SDECL_HOOK(EGLBoolean, EglMakeCurrent,
     EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
 {
+    const EGLContext previousContext = eglGetCurrentContext();
+    const EGLSurface previousDrawSurface = eglGetCurrentSurface(EGL_DRAW);
     EGLBoolean result = EglMakeCurrent(display, draw, read, context);
     // eglMakeCurrent may be called repeatedly during GTA startup and gameplay.
     // Avoid a syscall + thread-name lookup + disk-backed log write on every call.
@@ -675,6 +677,12 @@ SDECL_HOOK(EGLBoolean, EglMakeCurrent,
                 else if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_PATH_ERROR: self-test results");
             }
         }
+    }
+    if (result == EGL_TRUE && context != EGL_NO_CONTEXT &&
+        context == g_lastObservedContext && previousDrawSurface != draw)
+    {
+        SceneResolutionRedirectOnEglSurfaceTransition(
+            context, previousDrawSurface, draw);
     }
     return result;
 }

@@ -280,6 +280,8 @@ static volatile unsigned int g_gameplayGateEligibleFrames = 0;
 static volatile unsigned int g_gameplayGateRejectedFrames = 0;
 static volatile unsigned int g_sceneRedirectPresentLimitSkips = 0;
 static volatile unsigned int g_sceneRedirectPresentResets = 0;
+static volatile unsigned int g_sceneEglSurfaceTransitions = 0;
+static volatile unsigned int g_sceneSurfaceTransitionAborts = 0;
 static volatile unsigned int g_sceneRedirectRearmGameplayGateSkips = 0;
 // Counts default-target rebinds kept inside the same redirected frame.
 static volatile unsigned int g_sceneRedirectBackbufferRebinds = 0;
@@ -883,6 +885,88 @@ void AbandonRenderTraceContext(EGLContext context)
         g_sceneRedirectTargetBound = false;
         g_sceneInternalGl = false;
         memset(&g_sceneFrame, 0, sizeof(g_sceneFrame));
+    }
+}
+
+void SceneResolutionRedirectOnEglSurfaceTransition(
+    EGLContext context, EGLSurface previousSurface, EGLSurface newSurface)
+{
+    if (context == EGL_NO_CONTEXT || previousSurface == newSurface)
+        return;
+    if (eglGetCurrentContext() != context)
+        return;
+
+    __sync_fetch_and_add(&g_sceneEglSurfaceTransitions, 1u);
+
+    SceneRedirectFrame& frame = g_sceneFrame;
+    bool abortedRedirect = false;
+    if (frame.context == context && frame.active && frame.surface != newSurface) {
+        // A private low-resolution frame must never be carried across an EGL
+        // window-surface replacement. Drop the incomplete frame and restore
+        // the original draw/read targets before the next game frame begins.
+        g_sceneRedirectActive = false;
+        g_sceneRedirectTargetBound = false;
+        g_sceneInternalGl = true;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)frame.readFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
+
+        GLint restoreWidth = frame.viewport[2];
+        GLint restoreHeight = frame.viewport[3];
+        if (frame.drawFbo == 0 && newSurface != EGL_NO_SURFACE) {
+            EGLint surfaceWidth = 0, surfaceHeight = 0;
+            const EGLDisplay display = eglGetCurrentDisplay();
+            if (display != EGL_NO_DISPLAY &&
+                eglQuerySurface(display, newSurface, EGL_WIDTH, &surfaceWidth) &&
+                eglQuerySurface(display, newSurface, EGL_HEIGHT, &surfaceHeight) &&
+                surfaceWidth > 0 && surfaceHeight > 0) {
+                restoreWidth = surfaceWidth;
+                restoreHeight = surfaceHeight;
+            }
+        }
+        if (frame.drawFbo == 0 && restoreWidth > 0 && restoreHeight > 0)
+            glViewport(0, 0, restoreWidth, restoreHeight);
+        else
+            glViewport(frame.viewport[0], frame.viewport[1],
+                frame.viewport[2], frame.viewport[3]);
+
+        glScissor(frame.scissor[0], frame.scissor[1],
+            frame.scissor[2], frame.scissor[3]);
+        if (frame.scissorEnabled) glEnable(GL_SCISSOR_TEST);
+        else glDisable(GL_SCISSOR_TEST);
+        g_sceneInternalGl = false;
+
+        frame.active = false;
+        g_sceneRedirectConsumedForPresent = false;
+        __sync_fetch_and_add(&g_sceneSurfaceTransitionAborts, 1u);
+        abortedRedirect = true;
+    }
+
+    // The previous default framebuffer belongs to the old EGL surface. It is
+    // not a valid re-arm target for the new surface, even when dimensions match.
+    g_sceneRedirectConsumedForPresent = false;
+    if (frame.context == context && frame.surface != newSurface)
+        __atomic_store_n(&g_sceneLastCompletedDestinationFbo, -1, __ATOMIC_RELAXED);
+
+    logger->Info("[AML FSR] EGL draw-surface transition: context=%p previous=%p current=%p active-frame-aborted=%s",
+        (void*)context, (void*)previousSurface, (void*)newSurface,
+        abortedRedirect ? "YES" : "NO");
+
+    char path[1200] = {};
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
+        FILE* file = fopen(path, "a");
+        if (file) {
+            fprintf(file, "\\n[EGL Draw Surface Transition]\\n");
+            fprintf(file, "Context: %p\\nPrevious draw surface: %p\\nNew draw surface: %p\\n",
+                (void*)context, (void*)previousSurface, (void*)newSurface);
+            fprintf(file, "Active scene redirect aborted: %s\\n",
+                abortedRedirect ? "YES" : "NO");
+            fprintf(file, "Total surface transitions: %u\\n",
+                __atomic_load_n(&g_sceneEglSurfaceTransitions, __ATOMIC_RELAXED));
+            fprintf(file, "Aborted redirects on surface transition: %u\\n",
+                __atomic_load_n(&g_sceneSurfaceTransitionAborts, __ATOMIC_RELAXED));
+            fflush(file);
+            fclose(file);
+        }
     }
 }
 
