@@ -654,28 +654,15 @@ SDECL_HOOK(EGLBoolean, EglMakeCurrent,
                 version, renderer ? renderer : "unknown", vendor ? vendor : "unknown");
             bool computeAttempted = false;
             bool computeReady = false;
-            const char* computeError = NULL;
+            const char* computeError = "DEFERRED: initialize only on the context that processes the live game frame";
             if (strstr(version, "OpenGL ES 3.2") != NULL)
             {
-                computeAttempted = true;
-                computeReady = FSR_Initialize();
-                computeError = FSR_GetLastError();
-                logger->Info("[AML FSR] FSR compute shader initialization: %s%s",
-                    computeReady ? "SUCCESS" : "FAILED", computeReady ? "" : (computeError ? computeError : ""));
-                if (computeReady && !g_fsrSelfTestDone)
-                {
-                    // Do not run a synchronous GPU readback during game startup.
-                    // FSR_RunSelfTest dispatches compute work and then calls
-                    // glReadPixels, which can force the driver to wait for the GPU.
-                    // The real scene pipeline is validated by its normal GL checks.
-                    // Keep the explicit self-test function available for diagnostics,
-                    // but skip this startup stall on the gameplay path.
-                    g_fsrSelfTestDone = true;
-                    g_fsrSelfTestPassed = false;
-                    snprintf(g_fsrSelfTestDetails, sizeof(g_fsrSelfTestDetails),
-                        "SKIPPED: synchronous startup GPU readback disabled");
-                    logger->Info("[AML FSR] Standalone GPU self-test skipped at startup to avoid synchronous readback stall");
-                }
+                // Do not compile EASU/RCAS on every EGL context transition.
+                // GTA may first make a bootstrap context current and later switch
+                // to its actual render context. Shader compilation is deferred
+                // until the live-frame path, where FSR_Initialize() runs once
+                // for the context that owns the presentation work.
+                logger->Info("[AML FSR] GLES 3.2 available; FSR shader initialization deferred to live-frame context");
                 InstallGameGLTrace();
             }
             else
