@@ -66,8 +66,8 @@ vec2 weightY(float dx, float dy,float c, float std)
 void main()
 {
 	int mode = OperationMode;
-	float edgeThreshold = EdgeThreshold;
-	float edgeSharpness = EdgeSharpness;
+	float edgeThreshold = uEdgeThreshold;
+	float edgeSharpness = uEdgeSharpness;
 
 	vec4 color;
 	if(mode == 1)
@@ -98,7 +98,7 @@ void main()
 			vec4 right = textureGather(ps0,coord + highp vec2(ViewportInfo[0].x, 0.0), OperationMode);
 			vec4 upDown;
 			upDown.xy = textureGather(ps0,coord + highp vec2(0.0, -ViewportInfo[0].y), OperationMode).wz;
-			upDown.zw  = textureGather(ps0,coord+ highp vec2(0.0, ViewportInfo[0].y), mode).yx;
+			upDown.zw  = textureGather(ps0,coord+ highp vec2(0.0, ViewportInfo[0].y), OperationMode).yx;
 
 			float mean = (left.y+left.z+right.x+right.w)*0.25;
 			left = left - vec4(mean);
