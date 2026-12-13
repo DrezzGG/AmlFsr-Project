@@ -59,6 +59,13 @@ struct FramebufferInfo {
     unsigned int bindCalls;
     bool used;
 };
+struct FramebufferDeleteEvent {
+    GLuint id;
+    uintptr_t caller;
+    uintptr_t context;
+    unsigned int threadId;
+    unsigned long long timestampNs;
+};
 
 static TextureInfo* FindTexture(GLuint id, bool create);
 static FramebufferInfo* FindFramebuffer(GLuint id, bool create);
@@ -68,6 +75,9 @@ static TextureInfo g_textures[1024] = {};
 static AttachmentInfo g_attachments[128] = {};
 static RenderbufferInfo g_renderbuffers[64] = {};
 static FramebufferInfo g_framebuffers[128] = {};
+static FramebufferDeleteEvent g_framebufferDeleteEvents[64] = {};
+static unsigned int g_framebufferDeleteEventCount = 0;
+static unsigned int g_framebufferDeleteEventHead = 0;
 static unsigned int g_framebufferGenCalls = 0;
 static unsigned int g_texImageCalls = 0, g_texStorageCalls = 0;
 static unsigned int g_fboTextureAttachCalls = 0, g_fboRenderbufferAttachCalls = 0;
@@ -2687,6 +2697,22 @@ SDECL_HOOK(void, GlGenFramebuffers, GLsizei count, GLuint* framebuffers)
 SDECL_HOOK(void, GlDeleteFramebuffers, GLsizei count, const GLuint* framebuffers)
 {
     if (!g_captureRenderDiagnostics) { GlDeleteFramebuffers(count, framebuffers); return; }
+    const uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    const uintptr_t context = (uintptr_t)eglGetCurrentContext();
+    const unsigned int tid = (unsigned int)syscall(SYS_gettid);
+    const unsigned long long timestampNs = GetMonotonicTimestampNs();
+    if (framebuffers && count > 0) {
+        for (GLsizei n = 0; n < count; ++n) {
+            const unsigned int slot = __atomic_fetch_add(&g_framebufferDeleteEventHead, 1u, __ATOMIC_RELAXED) % 64u;
+            FramebufferDeleteEvent& event = g_framebufferDeleteEvents[slot];
+            event.id = framebuffers[n];
+            event.caller = caller;
+            event.context = context;
+            event.threadId = tid;
+            event.timestampNs = timestampNs;
+            __atomic_fetch_add(&g_framebufferDeleteEventCount, 1u, __ATOMIC_RELAXED);
+        }
+    }
     GlDeleteFramebuffers(count, framebuffers);
     if (!framebuffers || count <= 0) return;
     for (GLsizei n = 0; n < count; ++n) {
@@ -3944,6 +3970,17 @@ bool AppendRenderTraceDiagnostic()
             fb.id, fb.generationModule[0] ? fb.generationModule : "unknown",
             (unsigned long)fb.generationOffset, (void*)fb.generationCaller,
             fb.bindCalls, (void*)fb.lastBindCaller);
+    }
+    const unsigned int deleteCount = __atomic_load_n(&g_framebufferDeleteEventCount, __ATOMIC_RELAXED);
+    const unsigned int deleteHead = __atomic_load_n(&g_framebufferDeleteEventHead, __ATOMIC_RELAXED);
+    const unsigned int deleteRetained = deleteCount < 64u ? deleteCount : 64u;
+    fprintf(f,"Recent framebuffer deletions (retained=%u total=%u):\\n", deleteRetained, deleteCount);
+    for (unsigned int n = 0; n < deleteRetained; ++n) {
+        const unsigned int slot = (deleteHead + 64u - deleteRetained + n) % 64u;
+        const FramebufferDeleteEvent& event = g_framebufferDeleteEvents[slot];
+        fprintf(f,"  FBO=%u caller=%p EGL=%p tid=%u mono_ns=%llu\\n",
+            event.id, (void*)event.caller, (void*)event.context,
+            event.threadId, event.timestampNs);
     }
     fprintf(f,"glBindFramebuffer calls: %u\nglViewport calls: %u\nglActiveTexture calls: %u\nglBindTexture calls: %u\n",
         g_framebufferBindCalls,g_viewportCalls,g_activeTextureCalls,g_bindTextureCalls);
