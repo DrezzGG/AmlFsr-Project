@@ -20,7 +20,7 @@ static unsigned long long GetMonotonicTimestampNs();
 static uintptr_t ReadAltBackTargetGlobal();
 
 static const bool kEnableSceneRedirectForDiagnosticBuild = true; // Enable only the verified non-zero RenderWare scene-target path.
-static const bool kEnableDefaultBackbufferRedirectFallback = false; // FBO-0 is a different composition path; keep it native.
+static const bool kEnableDefaultBackbufferRedirectFallback = true; // Guarded fallback: exact GTA backbuffer callsite plus prior-frame gameplay geometry and full-surface EGL checks.
 
 #ifndef AML_FSR_BUILD_ID
 #define AML_FSR_BUILD_ID "UNKNOWN_BUILD"
