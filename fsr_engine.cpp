@@ -584,12 +584,15 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     constants.input.height = (uint32_t)sourceHeight;
     constants.output.width = (uint32_t)outputWidth;
     constants.output.height = (uint32_t)outputHeight;
+    const bool runRcas = GetFSRSharpnessPercent() > 0;
     FsrEasuCon(constants.const0, constants.const1, constants.const2, constants.const3,
                (float)sourceWidth, (float)sourceHeight,
                (float)sourceWidth, (float)sourceHeight,
                (float)outputWidth, (float)outputHeight);
-    memcpy(constants.const0RCAS, constants.const0, sizeof(constants.const0));
-    FsrRcasCon(constants.const0RCAS, GetFSRSharpness());
+    if (runRcas) {
+        memcpy(constants.const0RCAS, constants.const0, sizeof(constants.const0));
+        FsrRcasCon(constants.const0RCAS, GetFSRSharpness());
+    }
 
     GLint oldRead = 0, oldDraw = 0, oldProgram = 0, oldActive = 0;
     GLint oldTexture = 0, oldGenericUbo = 0, oldIndexedUbo = 0;
@@ -663,22 +666,31 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     const uint64_t easuStartNs = FSR_MonotonicNs();
     glUseProgram(g_easuProgram);
     glBindTexture(GL_TEXTURE_2D, sourceTexture);
-    glBindImageTexture(2, g_intermediateTexture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    // When sharpening is disabled, write EASU directly to the final texture.
+    // This skips the complete RCAS compute pass and the intermediate texture
+    // read/write traffic on low-end GPUs.
+    const GLuint easuOutputTexture = runRcas ? g_intermediateTexture : g_outputTexture;
+    glBindImageTexture(2, easuOutputTexture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     glDispatchCompute(groupsX, groupsY, 1);
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    GLbitfield easuBarrier = GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+                             GL_TEXTURE_FETCH_BARRIER_BIT;
+    if (!runRcas) easuBarrier |= GL_FRAMEBUFFER_BARRIER_BIT;
+    glMemoryBarrier(easuBarrier);
     CheckPipelineStage("EASU dispatch and barrier");
     easuSubmitNs = FSR_MonotonicNs() - easuStartNs;
 
     // Pass 2: AMD RCAS contrast-adaptive sharpening, writing to a distinct target.
-    const uint64_t rcasStartNs = FSR_MonotonicNs();
-    glUseProgram(g_rcasProgram);
-    glBindTexture(GL_TEXTURE_2D, g_intermediateTexture);
-    glBindImageTexture(2, g_outputTexture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-    glDispatchCompute(groupsX, groupsY, 1);
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT |
-                    GL_TEXTURE_FETCH_BARRIER_BIT);
-    CheckPipelineStage("RCAS dispatch and barrier");
-    rcasSubmitNs = FSR_MonotonicNs() - rcasStartNs;
+    if (runRcas) {
+        const uint64_t rcasStartNs = FSR_MonotonicNs();
+        glUseProgram(g_rcasProgram);
+        glBindTexture(GL_TEXTURE_2D, g_intermediateTexture);
+        glBindImageTexture(2, g_outputTexture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+        glDispatchCompute(groupsX, groupsY, 1);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT |
+                        GL_TEXTURE_FETCH_BARRIER_BIT);
+        CheckPipelineStage("RCAS dispatch and barrier");
+        rcasSubmitNs = FSR_MonotonicNs() - rcasStartNs;
+    }
 
     // Present the upscaled result into the caller-selected framebuffer.
     const uint64_t presentStartNs = FSR_MonotonicNs();
@@ -725,7 +737,9 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
         return false;
     }
 
-    snprintf(g_lastError, sizeof(g_lastError), "EASU + RCAS completed: %dx%d -> %dx%d",
+    snprintf(g_lastError, sizeof(g_lastError),
+             runRcas ? "EASU + RCAS completed: %dx%d -> %dx%d"
+                     : "EASU completed (RCAS bypassed): %dx%d -> %dx%d",
              sourceWidth, sourceHeight, outputWidth, outputHeight);
 
     // CPU submission timings only; GPU execution time is not measured here.
