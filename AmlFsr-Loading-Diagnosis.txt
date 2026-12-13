@@ -30,3 +30,19 @@ Build candidate: ab199f9d19c693f5c12e22d1035431ecce14672c
 
 VALIDATION LIMIT
 This candidate is a safer post-load diagnostic build, not a confirmed fix for the black 3D scene or frozen-frame symptom. CI success will prove compilation and artifact creation only. Device testing is still required to confirm scene motion and pause/resume recovery.
+
+POST-RESUME NATIVE PRESENT RECOVERY CANDIDATE
+Build candidate: EGL surface rebind recovery follow-up
+
+SOURCE CHANGE
+1. After a successful eglMakeCurrent binding change (context, draw surface, or read surface), retain the existing pre-detach framebuffer restore and lifecycle reset.
+2. Arm a render-thread recovery guard. While armed, BeginSceneResolutionRedirectForRenderTarget rejects FSR redirection, allowing the next game frame to render to the native framebuffer.
+3. Release the guard only after eglSwapBuffers returns EGL_TRUE. The existing present-boundary re-arm can then resume FSR on a subsequent frame.
+4. Treat a context/read-binding change as a recovery boundary even when the draw-surface handle is reused.
+5. Record surface transition count, redirect attempts bypassed, successful native-present releases, and whether recovery remains pending in AmlFsr-Diagnostic.log.
+
+SCOPE
+This change does not alter the GTA loading-complete event gate, shader compilation timing, FSR presets, or the scene upscaling pipeline. It is intended to prevent the first post-resume frame from being intercepted using stale private-target state.
+
+VALIDATION LIMIT
+This is a recovery candidate, not a confirmed device fix. CI success proves compilation and artifact creation only. Device validation must confirm that the 3D scene renders after launch and continues moving after pause/resume. Check the diagnostic line "EGL resume native-present guard"; a successful cycle should show at least one surface transition and a matching successful native-present release, with pending=NO after recovery.
