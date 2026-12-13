@@ -303,6 +303,12 @@ static volatile unsigned int g_sceneResumeNativeSurfaceTransitions = 0;
 static volatile unsigned int g_sceneResumeNativePresentSkips = 0;
 static volatile unsigned int g_sceneResumeNativePresentReleases = 0;
 static volatile unsigned int g_sceneResumePresentGapRecoveries = 0;
+// Once a real pause/resume boundary is detected, keep the remainder of this
+// game session on GTA's native renderer. This avoids re-entering a suspect
+// private scene target repeatedly after resume.
+static volatile int g_sceneResumeNativeOnly = 0;
+static volatile int g_sceneResumeNativeOnlyReason = 0;
+static volatile unsigned int g_sceneResumeNativeOnlySkips = 0;
 // Counts default-target rebinds kept inside the same redirected frame.
 static volatile unsigned int g_sceneRedirectBackbufferRebinds = 0;
 static GLuint g_sceneTargetFbo = 0;
@@ -569,6 +575,10 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
 {
     if (!kEnableSceneRedirectForDiagnosticBuild) return false;
     __sync_fetch_and_add(&g_sceneRedirectAttempts, 1u);
+    if (__atomic_load_n(&g_sceneResumeNativeOnly, __ATOMIC_ACQUIRE) != 0) {
+        __sync_fetch_and_add(&g_sceneResumeNativeOnlySkips, 1u);
+        return false;
+    }
     if (bindTarget != GL_FRAMEBUFFER && bindTarget != GL_DRAW_FRAMEBUFFER) {
         RecordSceneRedirectRejection(kSceneRejectFramebufferState);
         return false;
@@ -1235,8 +1245,16 @@ void SceneResolutionRedirectOnEglSurfaceTransition(
     g_sceneResumeNativePresentPending = true;
     g_sceneResumeNativePresentsRemaining = kSceneResumeNativePresentWarmupFrames;
     __sync_fetch_and_add(&g_sceneResumeNativeSurfaceTransitions, 1u);
+    // The first MakeCurrent after plugin startup has no previous draw surface.
+    // Only quarantine FSR after an actual previously-bound surface is replaced.
+    if (previousSurface != EGL_NO_SURFACE) {
+        __atomic_store_n(&g_sceneResumeNativeOnlyReason, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_sceneResumeNativeOnly, 1, __ATOMIC_RELEASE);
+        if (logger)
+            logger->Info("[AML FSR] RESUME QUARANTINE: EGL surface changed; native rendering will remain active until the game restarts");
+    }
     if (logger)
-        logger->Info("[AML FSR] EGL surface recovery armed: require %u successful native presents before redirect reactivation (old=%p new=%p)",
+        logger->Info("[AML FSR] EGL surface recovery armed: require %u successful native presents (old=%p new=%p)",
             kSceneResumeNativePresentWarmupFrames,
             (void*)previousSurface, (void*)newSurface);
     char path[1200] = {};
@@ -1268,16 +1286,22 @@ void SceneResolutionRedirectOnPresentationGap(
     g_sceneResumeNativePresentPending = true;
     g_sceneResumeNativePresentsRemaining = kSceneResumeNativePresentWarmupFrames;
     __sync_fetch_and_add(&g_sceneResumePresentGapRecoveries, 1u);
+    __atomic_store_n(&g_sceneResumeNativeOnlyReason, 2, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneResumeNativeOnly, 1, __ATOMIC_RELEASE);
 
     if (logger)
-        logger->Info("[AML FSR] EGL present-gap recovery armed: gap=%llu ms; require %u successful native presents before FSR reactivation",
-            gapMs, kSceneResumeNativePresentWarmupFrames);
+        logger->Info("[AML FSR] RESUME QUARANTINE: presentation gap=%llu ms; native rendering will remain active until the game restarts",
+            gapMs);
 }
 
 void SceneResolutionRedirectOnEglContextLost(EGLContext context)
 {
     if (context == EGL_NO_CONTEXT)
         return;
+    __atomic_store_n(&g_sceneResumeNativeOnlyReason, 3, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneResumeNativeOnly, 1, __ATOMIC_RELEASE);
+    if (logger)
+        logger->Info("[AML FSR] RESUME QUARANTINE: EGL context lost; native rendering will remain active until the game restarts");
     ResetSceneRedirectLifecycleState(
         context, true, EGL_NO_SURFACE, "EGL_CONTEXT_LOST_OR_DESTROYED");
 }
@@ -3885,6 +3909,7 @@ static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
 static void TryRearmSceneResolutionRedirectForNextFrame()
 {
     if (!kEnableSceneRedirectForDiagnosticBuild ||
+        __atomic_load_n(&g_sceneResumeNativeOnly, __ATOMIC_ACQUIRE) != 0 ||
         g_sceneRedirectActive || g_sceneRedirectConsumedForPresent)
         return;
 
@@ -4225,6 +4250,10 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneResumeNativePresentReleases, __ATOMIC_RELAXED),
         g_sceneResumeNativePresentPending ? "YES" : "NO",
         g_sceneResumeNativePresentsRemaining);
+    fprintf(f,"EGL resume native-only quarantine: active=%s reason=%d redirect attempts bypassed=%u\n",
+        __atomic_load_n(&g_sceneResumeNativeOnly, __ATOMIC_ACQUIRE) ? "YES" : "NO",
+        __atomic_load_n(&g_sceneResumeNativeOnlyReason, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneResumeNativeOnlySkips, __ATOMIC_RELAXED));
     fprintf(f,"Default-target rebinds kept inside active frame=%u (FSR closes only at successful present boundary)\n",
         __atomic_load_n(&g_sceneRedirectBackbufferRebinds, __ATOMIC_RELAXED));
     fprintf(f,"Rejected: draw=false=%u FSR-disabled=%u already-active=%u no-context=%u no-surface=%u surface-query=%u framebuffer-state=%u invalid-scale=%u FSR-init=%u target-allocation=%u\n",

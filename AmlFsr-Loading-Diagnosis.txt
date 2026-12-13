@@ -66,3 +66,24 @@ SOURCE CHANGE
 
 SCOPE AND LIMIT
 This is a targeted recovery candidate for stale scene-frame state after Android pause/background/resume. The three native presents provide a short settling window for the replacement or resumed backbuffer. A long normal rendering stall can also trigger the same conservative native warmup; it does not disable FSR. CI still proves compilation only, not the result on the Vivo device. No additional device log is required.
+
+
+DETERMINISTIC RESUME FALLBACK — NATIVE-ONLY QUARANTINE
+Candidate: session-safe fallback for persistent post-resume freeze
+
+WHY THIS REPLACES THE PREVIOUS WARMUP-ONLY APPROACH
+The prior candidate waited three successful native presents and then re-enabled the same FSR scene redirect. The device still reproduced the frozen 3D frame. That means a short timing delay is not sufficient evidence that the private RenderWare target is safe to reuse.
+
+SOURCE CHANGE
+1. After a real EGL draw-surface replacement, a long successful-present gap (at least 1,000 ms), or EGL context loss, mark the FSR scene redirect as quarantined.
+2. Once quarantined, BeginSceneResolutionRedirectForRenderTarget refuses all FSR scene interception and TryRearmSceneResolutionRedirectForNextFrame refuses to re-arm it.
+3. GTA continues rendering natively for the remainder of the current game/plugin session. Restarting the game creates a fresh plugin state and permits FSR again.
+4. The quarantine is not set on the initial EGL bind at game startup, where there is no previous draw surface.
+5. Preserve the post-load shader gate and #681 gameplay complexity gate.
+
+EXPECTED DIAGNOSTIC INTERPRETATION
+- If the world resumes moving under native rendering, the freeze is isolated to FSR scene redirection or its private target lifecycle.
+- If the world still freezes with redirect quarantined, stop changing the FSR target path: investigate the game's native EGL/RenderWare resume behavior instead.
+
+TRADE-OFF
+FSR is intentionally bypassed after a detected resume boundary until the game is restarted. This is a safe fallback and a diagnostic isolation step, not a claim that the FSR resume path itself is fixed. No device log upload is requested.
