@@ -118,7 +118,7 @@ GitHub Actions builds the native plugin and publishes downloadable artifacts whe
 
 ## Diagnostic capture behavior
 
-The diagnostic build captures 900 successful presents (typically about 15–30 seconds depending on frame pacing) without drawing a progress overlay over the game. It writes passive EGL context/surface transition markers and periodic checkpoints to `AmlFsr-Diagnostic.log`. The larger bounded event history is intended to retain a pause/resume reproduction during this capture window. A completed CI build is not proof of device stability; pause/resume and visible scene output must still be tested on hardware.
+The diagnostic build captures 900 successful presents (typically about 15–45 seconds depending on frame pacing) without drawing a progress overlay over the game. It writes passive EGL context/surface transition markers and periodic checkpoints to `AmlFsr-Diagnostic.log`. The larger bounded event history is intended to retain a pause/resume reproduction during this capture window. A completed CI build is not proof of device stability; pause/resume and visible scene output must still be tested on hardware.
 
 Recommended device-test sequence:
 

@@ -602,9 +602,9 @@ static bool AppendRenderTraceProgressDiagnostic()
     fprintf(file, "Successful eglSwapBuffers captured: %u\n", g_presentedFrames);
     fprintf(file, "Render trace hooks installed: %s\n", g_renderTraceInstalled ? "YES" : "NO");
     fprintf(file, "Final snapshot written: %s\n", g_traceSnapshotWritten ? "YES" : "NO");
-    fprintf(file, "Capture target successful presents: %u\\n", kRenderTraceCaptureFrames);
-    fprintf(file, "Diagnostic checkpoints written: %u\\n", g_diagnosticCheckpointCount);
-    fprintf(file, "EGL lifecycle events written: %u\\n", g_eglLifecycleEventCount);
+    fprintf(file, "Capture target successful presents: %u\n", kRenderTraceCaptureFrames);
+    fprintf(file, "Diagnostic checkpoints written: %u\n", g_diagnosticCheckpointCount);
+    fprintf(file, "EGL lifecycle events written: %u\n", g_eglLifecycleEventCount);
     bool flushOk = fflush(file) == 0;
     int closeResult = fclose(file);
     if (logger && (!flushOk || closeResult != 0))
