@@ -338,6 +338,17 @@ static volatile unsigned int g_sceneRedirectActivated = 0;
 static volatile unsigned int g_sceneRedirectFsrCompleted = 0;
 static volatile unsigned int g_sceneRedirectFsrFailed = 0;
 static volatile unsigned int g_sceneRedirectLinearFallback = 0;
+// Per-redirect draw telemetry: distinguish a live scene entering the private
+// FBO from a redirect that only captures a stale/empty target.
+static volatile unsigned int g_sceneRedirectDrawCalls = 0;
+static volatile unsigned int g_sceneRedirectTargetUnboundDrawCalls = 0;
+static volatile unsigned int g_sceneRedirectClearCalls = 0;
+static volatile unsigned long long g_sceneRedirectDrawVertices = 0;
+static volatile unsigned int g_sceneRedirectLastDrawCalls = 0;
+static volatile unsigned int g_sceneRedirectLastTargetUnboundDrawCalls = 0;
+static volatile unsigned int g_sceneRedirectLastClearCalls = 0;
+static volatile unsigned long long g_sceneRedirectLastDrawVertices = 0;
+static volatile unsigned int g_sceneRedirectReports = 0;
 // Last successful scene upscale target, correlated with the FBO still bound
 // at the next successful EGL present. Telemetry only; never changes routing.
 static volatile GLint g_sceneLastCompletedDestinationFbo = -1;
@@ -581,6 +592,10 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     g_sceneRedirectActive = true;
     g_sceneRedirectTargetBound = true;
     g_sceneRedirectConsumedForPresent = true;
+    __atomic_store_n(&g_sceneRedirectDrawCalls, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneRedirectTargetUnboundDrawCalls, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneRedirectClearCalls, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneRedirectDrawVertices, 0ull, __ATOMIC_RELAXED);
     g_sceneInternalGl = true;
     glBindFramebuffer(bindTarget, g_sceneTargetFbo);
     glViewport(0, 0, lowWidth, lowHeight);
@@ -609,6 +624,17 @@ static void EndSceneResolutionRedirect()
     SceneRedirectFrame& frame = g_sceneFrame;
     if (!frame.active) return;
 
+    // Snapshot what actually rendered into the private target before disabling
+    // remapping. A high redirect count with zero target draws means the chosen
+    // RenderWare boundary is too early or another FBO took over mid-scene.
+    __atomic_store_n(&g_sceneRedirectLastDrawCalls,
+        __atomic_load_n(&g_sceneRedirectDrawCalls, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneRedirectLastTargetUnboundDrawCalls,
+        __atomic_load_n(&g_sceneRedirectTargetUnboundDrawCalls, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneRedirectLastClearCalls,
+        __atomic_load_n(&g_sceneRedirectClearCalls, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneRedirectLastDrawVertices,
+        __atomic_load_n(&g_sceneRedirectDrawVertices, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     // Disable game-call remapping before FSR touches the presentation FBO.
     g_sceneRedirectActive = false;
     g_sceneRedirectTargetBound = false;
@@ -1866,6 +1892,8 @@ SDECL_HOOK(void, GlDeleteTextures, GLsizei count, const GLuint* textures)
 SDECL_HOOK(void, GlClear, GLbitfield mask)
 {
     if (g_sceneInternalGl) { GlClear(mask); return; }
+    if (g_sceneRedirectActive && g_sceneRedirectTargetBound)
+        __sync_fetch_and_add(&g_sceneRedirectClearCalls, 1u);
     if (!g_captureRenderDiagnostics) { GlClear(mask); return; }
     GlClear(mask);
     ++g_clearCalls;
@@ -1904,6 +1932,14 @@ SDECL_HOOK(void, GlUseProgram, GLuint program)
 SDECL_HOOK(void, GlDrawArrays, GLenum mode, GLint first, GLsizei count)
 {
     if (g_sceneInternalGl) { GlDrawArrays(mode, first, count); return; }
+    if (g_sceneRedirectActive) {
+        if (g_sceneRedirectTargetBound) {
+            __sync_fetch_and_add(&g_sceneRedirectDrawCalls, 1u);
+            __sync_fetch_and_add(&g_sceneRedirectDrawVertices, count > 0 ? (unsigned int)count : 0u);
+        } else {
+            __sync_fetch_and_add(&g_sceneRedirectTargetUnboundDrawCalls, 1u);
+        }
+    }
     ++g_presentDrawCalls;
     RecordPrimitiveModeForPresent(mode, count);
     if (mode == GL_TRIANGLES && count >= 24) {
@@ -1927,6 +1963,14 @@ SDECL_HOOK(void, GlDrawArrays, GLenum mode, GLint first, GLsizei count)
 SDECL_HOOK(void, GlDrawElements, GLenum mode, GLsizei count, GLenum type, const void* indices)
 {
     if (g_sceneInternalGl) { GlDrawElements(mode, count, type, indices); return; }
+    if (g_sceneRedirectActive) {
+        if (g_sceneRedirectTargetBound) {
+            __sync_fetch_and_add(&g_sceneRedirectDrawCalls, 1u);
+            __sync_fetch_and_add(&g_sceneRedirectDrawVertices, count > 0 ? (unsigned int)count : 0u);
+        } else {
+            __sync_fetch_and_add(&g_sceneRedirectTargetUnboundDrawCalls, 1u);
+        }
+    }
     ++g_presentDrawCalls;
     RecordPrimitiveModeForPresent(mode, count);
     if (mode == GL_TRIANGLES && count >= 24) {
@@ -3288,6 +3332,11 @@ void AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLinearFallback, __ATOMIC_RELAXED));
+    fprintf(f,"Last redirected frame contents: private-target draws=%u vertices=%llu clears=%u draws-while-target-unbound=%u\n",
+        __atomic_load_n(&g_sceneRedirectLastDrawCalls, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectLastDrawVertices, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectLastClearCalls, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectLastTargetUnboundDrawCalls, __ATOMIC_RELAXED));
     fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
         __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
