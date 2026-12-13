@@ -167,8 +167,8 @@ static bool AppendFpsMsDiagnostic()
         swapTimes[j] = sv;
     }
 
-    fprintf(file, "\\n[FPS & MS Performance - EGL Swap Sampling]\\n");
-    fprintf(file, "Samples: %u successful frame intervals\\n", count);
+    fprintf(file, "\n[FPS & MS Performance - EGL Swap Sampling]\n");
+    fprintf(file, "Samples: %u successful frame intervals\n", count);
     if (count > 0) {
         const double avgFrameMs = (double)totalInterval / (double)count / 1000000.0;
         const double avgFps = avgFrameMs > 0.0 ? 1000.0 / avgFrameMs : 0.0;
@@ -177,20 +177,20 @@ static bool AppendFpsMsDiagnostic()
         const double p95Ms = (double)intervals[p95Index] / 1000000.0;
         const double p99Ms = (double)intervals[p99Index] / 1000000.0;
         const double low1Fps = p99Ms > 0.0 ? 1000.0 / p99Ms : 0.0;
-        fprintf(file, "Average FPS: %.2f\\nAverage frame time: %.3f ms\\n", avgFps, avgFrameMs);
-        fprintf(file, "Frame time P95: %.3f ms\\nFrame time P99: %.3f ms\\nEstimated 1%% low FPS: %.2f\\n", p95Ms, p99Ms, low1Fps);
-        fprintf(file, "Frame interval min/max: %.3f / %.3f ms\\n",
+        fprintf(file, "Average FPS: %.2f\nAverage frame time: %.3f ms\n", avgFps, avgFrameMs);
+        fprintf(file, "Frame time P95: %.3f ms\nFrame time P99: %.3f ms\nEstimated 1%% low FPS: %.2f\n", p95Ms, p99Ms, low1Fps);
+        fprintf(file, "Frame interval min/max: %.3f / %.3f ms\n",
             (double)minInterval / 1000000.0, (double)maxInterval / 1000000.0);
         const double avgSwapMs = (double)totalSwap / (double)count / 1000000.0;
-        fprintf(file, "CPU eglSwapBuffers average: %.3f ms\\nCPU eglSwapBuffers P95: %.3f ms\\n",
+        fprintf(file, "CPU eglSwapBuffers average: %.3f ms\nCPU eglSwapBuffers P95: %.3f ms\n",
             avgSwapMs, (double)swapTimes[p95Index] / 1000000.0);
-        fprintf(file, "CPU eglSwapBuffers min/max: %.3f / %.3f ms\\n",
+        fprintf(file, "CPU eglSwapBuffers min/max: %.3f / %.3f ms\n",
             (double)minSwap / 1000000.0, (double)maxSwap / 1000000.0);
     } else {
-        fprintf(file, "No successful frame intervals captured.\\n");
+        fprintf(file, "No successful frame intervals captured.\n");
     }
-    fprintf(file, "GPU frame time: N/A (no non-blocking GPU timer query available)\\n");
-    fprintf(file, "Note: frame time is measured between EGL swap starts; swap duration is CPU-side blocking time, not GPU execution time.\\n");
+    fprintf(file, "GPU frame time: N/A (no non-blocking GPU timer query available)\n");
+    fprintf(file, "Note: frame time is measured between EGL swap starts; swap duration is CPU-side blocking time, not GPU execution time.\n");
     const bool flushOk = fflush(file) == 0;
     const int closeResult = fclose(file);
     return flushOk && closeResult == 0;
