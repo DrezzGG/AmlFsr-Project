@@ -2,7 +2,7 @@
 #include <EGL/egl.h>
 void InstallRenderTraceHooks(void* glHandle);
 void DisableRenderTraceCapture();
-void AppendRenderTraceDiagnostic();
+bool AppendRenderTraceDiagnostic();
 void InstallRenderWareTraceHooks(void* gameHandle);
 // 0=idle, 1=collecting gameplay log, 2=log snapshot finished.
 void SetRenderTraceStatus(int status);
