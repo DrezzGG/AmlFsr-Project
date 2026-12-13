@@ -2651,10 +2651,10 @@ void AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLinearFallback, __ATOMIC_RELAXED));
     fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
-    fprintf(f,"Default-target rebinds kept inside active frame=%u (FSR closes only at successful present boundary)\\n",
-        __atomic_load_n(&g_sceneRedirectBackbufferRebinds, __ATOMIC_RELAXED));
         __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
+    fprintf(f,"Default-target rebinds kept inside active frame=%u (FSR closes only at successful present boundary)\n",
+        __atomic_load_n(&g_sceneRedirectBackbufferRebinds, __ATOMIC_RELAXED));
     fprintf(f,"Rejected: draw=false=%u FSR-disabled=%u already-active=%u no-context=%u no-surface=%u surface-query=%u framebuffer-state=%u invalid-scale=%u FSR-init=%u target-allocation=%u\n",
         __atomic_load_n(&g_sceneRedirectRejects[kSceneRejectDrawFalse], __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectRejects[kSceneRejectFsrDisabled], __ATOMIC_RELAXED),
