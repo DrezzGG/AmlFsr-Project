@@ -1,4 +1,6 @@
-#version 300 es
+#version 310 es
+
+// GLES 3.1+ required: textureGather is used by SGSR1.
 
 //============================================================================================================
 //
@@ -86,16 +88,16 @@ void main()
 		highp vec2 imgCoordPixel = floor(imgCoord);
 		highp vec2 coord = (imgCoordPixel*ViewportInfo[0].xy);
 		vec2 pl = (imgCoord+(-imgCoordPixel));
-		vec4  left = textureGather(ps0,coord, mode);
+		vec4  left = textureGather(ps0,coord, OperationMode);
 
 		float edgeVote = abs(left.z - left.y) + abs(color[mode] - left.y)  + abs(color[mode] - left.z) ;
 		if(edgeVote > edgeThreshold)
 		{
 			coord.x += ViewportInfo[0].x;
 
-			vec4 right = textureGather(ps0,coord + highp vec2(ViewportInfo[0].x, 0.0), mode);
+			vec4 right = textureGather(ps0,coord + highp vec2(ViewportInfo[0].x, 0.0), OperationMode);
 			vec4 upDown;
-			upDown.xy = textureGather(ps0,coord + highp vec2(0.0, -ViewportInfo[0].y),mode).wz;
+			upDown.xy = textureGather(ps0,coord + highp vec2(0.0, -ViewportInfo[0].y), OperationMode).wz;
 			upDown.zw  = textureGather(ps0,coord+ highp vec2(0.0, ViewportInfo[0].y), mode).yx;
 
 			float mean = (left.y+left.z+right.x+right.w)*0.25;
