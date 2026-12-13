@@ -3884,6 +3884,39 @@ bool AppendRenderTraceDiagnostic()
             event.payloadWords, event.consumedBytes, (unsigned long)event.callerOffset,
             (void*)event.context, (void*)event.surface);
     }
+    // Research cross-check: the Android RenderWare command stream uses
+    // rqTargetCreate/rqTargetSelect/rqTargetDelete with one opaque target pointer.
+    // Log these lifecycle records separately so target replacement ordering is
+    // readable without dereferencing game-owned objects or changing queue state.
+    fprintf(f,"\n[RenderWare Target Lifecycle]\n");
+    fprintf(f,"IDs: 26=rqTargetCreate, 27=rqTargetSelect, 28=rqTargetDelete; payload[0] is logged as an opaque pointer only.\n");
+    const uintptr_t currentCandidateTarget = g_sceneCandidateRwTarget;
+    unsigned int lifecycleCreateCount = 0, lifecycleSelectCount = 0, lifecycleDeleteCount = 0;
+    unsigned int candidateCreateCount = 0, candidateSelectCount = 0, candidateDeleteCount = 0;
+    for (unsigned int sequence = firstDispatchSequence; sequence < dispatchTotal; ++sequence) {
+        const RenderQueueDispatchEvent& event = g_renderQueueDispatchEvents[sequence % kRenderQueueDispatchCapacity];
+        if (__atomic_load_n(&event.ready, __ATOMIC_ACQUIRE) != sequence + 1u) continue;
+        if (event.commandId < 26u || event.commandId > 28u) continue;
+        const uintptr_t targetObject = event.payloadWords ? (uintptr_t)event.payload[0] : 0;
+        if (event.commandId == 26u) ++lifecycleCreateCount;
+        else if (event.commandId == 27u) ++lifecycleSelectCount;
+        else if (event.commandId == 28u) ++lifecycleDeleteCount;
+        const bool matchesCandidate = targetObject != 0 && targetObject == currentCandidateTarget;
+        if (matchesCandidate) {
+            if (event.commandId == 26u) ++candidateCreateCount;
+            else if (event.commandId == 27u) ++candidateSelectCount;
+            else if (event.commandId == 28u) ++candidateDeleteCount;
+        }
+        fprintf(f,"  lifecycle#%u epoch=%u tid=%u mono_ns=%llu command=%s object=%p candidate-match=%s payloadWords=%u consumed=%u context=%p surface=%p\n",
+            event.sequence, event.frameEpoch, event.threadId, event.timestampNs,
+            GetRenderQueueCommandName(event.commandId), (void*)targetObject,
+            matchesCandidate ? "YES" : "NO", event.payloadWords, event.consumedBytes,
+            (void*)event.context, (void*)event.surface);
+    }
+    fprintf(f,"Lifecycle totals: create=%u select=%u delete=%u | current candidate object=%p matches: create=%u select=%u delete=%u\n",
+        lifecycleCreateCount, lifecycleSelectCount, lifecycleDeleteCount,
+        (void*)currentCandidateTarget, candidateCreateCount, candidateSelectCount, candidateDeleteCount);
+    fprintf(f,"Note: candidate-match compares with the candidate pointer at snapshot time; it does not prove historical identity if the pointer was recycled.\n");
     fprintf(f,"RQRenderTarget::Select calls: %u (null-target=%u nonnull-target=%u first-target=%p first-force=%s)\n",
         g_rqSelectCalls, g_rqSelectNullTargetCalls, g_rqSelectNonNullTargetCalls,
         (void*)g_rqSelectFirstTarget, g_rqSelectFirstForce ? "YES" : "NO");
