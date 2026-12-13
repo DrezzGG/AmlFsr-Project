@@ -700,6 +700,7 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
 
     if(captureBoundary)RenderTraceOnSwapBegin(display,surface);
     DrawDiagnosticStatusOverlay(display, surface);
+    SceneResolutionRedirectCapturePresentBoundary();
     EGLBoolean result = EglSwapBuffers(display, surface);
     if (result == EGL_TRUE) SceneResolutionRedirectOnSuccessfulPresent();
     if(captureBoundary)RenderTraceOnSwapEnd(result==EGL_TRUE);
