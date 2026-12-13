@@ -1,0 +1,22 @@
+AML FSR — LOADING / PAUSE-RESUME SOURCE DIAGNOSIS
+Build family: Build 706 follow-up
+Date: 2026-12-13
+
+SOURCE FINDING
+render_trace.cpp / BeginSceneResolutionRedirectForRenderTarget() called FSR_Initialize() synchronously as soon as an eligible RenderWare target was selected. FSR_Initialize() compiles and links EASU and RCAS compute shaders on the current EGL context. This work could overlap the GTA New Game / Load Game phase and hold the loading/render thread.
+
+CHANGES IN THIS BUILD
+1. Add the FastLoading32-style native event profiler for New Game stage 1/2/3, Load Game before/after, and streaming update durations.
+2. Keep native rendering while the game is loading.
+3. Permit FSR shader initialization only after the stage-3 or Load Game after-event marks loading complete.
+4. Record stage and streaming timings in the on-device AmlFsr-Diagnostic.log.
+5. Preserve the #701-style EGL pre-detach native framebuffer restore, context/surface transition cleanup, and bounded GL error drains from the Build 706 follow-up branch.
+
+EXPECTED
+The loading phase no longer waits for EASU/RCAS compilation. The first post-load frame may still incur a one-time shader compilation hitch. This targets the loading screen hang, not zero hitch.
+
+VALIDATION
+CI proves compilation and artifact creation only. Real-device loading duration and pause/resume behavior are not claimed as verified. If the GTA build does not dispatch stage-3 or Load Game after-event, FSR remains disabled rather than compiling during loading.
+
+RUNTIME LOG
+After New Game or Load Game completes, AmlFsr-Diagnostic.log will contain "Native GTA Loading Profiler - FastLoading32 event pattern" with stage 1/2/3 durations and streaming totals. This is a source diagnosis, not a fabricated device log.

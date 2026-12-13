@@ -66,10 +66,12 @@ jobs:
             NDK_LIBS_OUT=build/libs
 
           cp build/libs/armeabi-v7a/libSaFsr32.so output/libSaFsr32.so
+          cp AmlFsr-Loading-Diagnosis.txt output/AmlFsr-Loading-Diagnosis.txt
 
       - name: Verify output
         run: |
           test -s output/libSaFsr32.so
+          test -s output/AmlFsr-Loading-Diagnosis.txt
           file output/*.so
 
       - name: Upload artifacts

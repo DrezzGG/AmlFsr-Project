@@ -3,6 +3,7 @@
 #include <mod/logger.h>
 #include <isautils.h>
 #include "renderer_config.h"
+#include "loading_diagnostics.h"
 
 void InstallEGLCreateContextHook();
 void BeginDiagnosticSession();
@@ -108,6 +109,7 @@ ON_MOD_LOAD()
     logger->Info("[AML FSR] Plugin loaded; FSR Setting tab is separate from GTA Display settings.");
     InitializeRendererConfig();
     BeginDiagnosticSession();
+    InstallLoadingDiagnostics();
     WriteRendererDiagnostic("MOD_LOAD", NULL, NULL, NULL, false, false);
     RegisterSettings();
     InstallEGLCreateContextHook();

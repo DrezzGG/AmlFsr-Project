@@ -14,6 +14,7 @@
 #include <time.h>
 #include <sys/prctl.h>
 #include "renderer_config.h"
+#include "loading_diagnostics.h"
 #include "fsr_engine.h"
 
 static unsigned long long GetMonotonicTimestampNs();
@@ -365,6 +366,7 @@ enum SceneRedirectRejectReason {
     kSceneRejectInvalidScale,
     kSceneRejectFsrInitialize,
     kSceneRejectTargetAllocation,
+    kSceneRejectLoadingInProgress,
     kSceneRejectCount
 };
 static volatile unsigned int g_sceneRedirectAttempts = 0;
@@ -463,6 +465,7 @@ static const char* SceneRedirectRejectName(int reason)
         case kSceneRejectInvalidScale: return "INVALID_RENDER_SCALE";
         case kSceneRejectFsrInitialize: return "FSR_INITIALIZE_FAILED";
         case kSceneRejectTargetAllocation: return "SCENE_TARGET_ALLOCATION_FAILED";
+        case kSceneRejectLoadingInProgress: return "GTA_LOADING_IN_PROGRESS_FSR_DEFERRED";
         default: return "UNKNOWN";
     }
 }
@@ -611,6 +614,15 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     if (lowWidth <= 0 || lowHeight <= 0 ||
         lowWidth >= width || lowHeight >= height) {
         RecordSceneRedirectRejection(kSceneRejectInvalidScale,
+            drawFbo, readFbo, viewport, width, height, lowWidth, lowHeight);
+        return false;
+    }
+
+    // EASU/RCAS shader compilation is synchronous on this EGL context. Keep
+    // native rendering during GTA loading; initialize FSR only after the
+    // FastLoading32-style stage-3 or Load Game after-event has completed.
+    if (!IsGameLoadingComplete()) {
+        RecordSceneRedirectRejection(kSceneRejectLoadingInProgress,
             drawFbo, readFbo, viewport, width, height, lowWidth, lowHeight);
         return false;
     }

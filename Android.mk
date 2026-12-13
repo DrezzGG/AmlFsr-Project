@@ -5,6 +5,7 @@ include $(CLEAR_VARS)
 LOCAL_MODULE := SaFsr32
 
 LOCAL_SRC_FILES := \
+    loading_diagnostics.cpp \
     main.cpp \
     renderer_config.cpp \
     egl_hook.cpp \
