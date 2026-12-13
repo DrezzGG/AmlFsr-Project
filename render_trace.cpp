@@ -1871,6 +1871,21 @@ SDECL_HOOK(void, RqCommandDrawNonIndexed, char** queueData)
     RqCommandDrawNonIndexed(queueData);
 }
 
+SDECL_HOOK(void, RqCommandTargetSelect, char** queueData)
+{
+    void* target = NULL;
+    if (queueData && *queueData)
+        memcpy(&target, *queueData, sizeof(target));
+    g_renderThreadCurrentRwTarget = (uintptr_t)target;
+    g_renderThreadTargetKnown = true;
+    RecordRenderQueueCommandEvent(1u, (uintptr_t)target,
+        (uintptr_t)__builtin_return_address(0));
+    __sync_fetch_and_add(&g_renderThreadTargetSelectCommandCalls, 1u);
+    __atomic_store_n(&g_renderThreadLastSelectedTarget,
+        (uintptr_t)target, __ATOMIC_RELAXED);
+    RqCommandTargetSelect(queueData);
+}
+
 // Passive consumer-side command trace. No queue data or game state is modified.
 SDECL_HOOK(char*, RenderQueueProcessCommand, void* self, char* cursor)
 {
