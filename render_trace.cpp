@@ -14,6 +14,8 @@
 #include "renderer_config.h"
 #include "fsr_engine.h"
 
+static unsigned long long GetMonotonicTimestampNs();
+
 typedef void (*HudSetHelpMessageFn)(const char*, unsigned short*, bool, bool, bool, unsigned int);
 static HudSetHelpMessageFn g_hudSetHelpMessage = NULL;
 static volatile int g_renderTraceStatus = 0;
