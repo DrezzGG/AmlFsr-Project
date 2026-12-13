@@ -107,6 +107,16 @@ static void AppendRuntimeCapabilities(bool computeAttempted, bool computeReady, 
 
 static bool g_contextProbeDone = false;
 static EGLContext g_lastObservedContext = EGL_NO_CONTEXT;
+static unsigned long long g_lastSuccessfulPresentNs = 0;
+static const unsigned long long kResumePresentGapThresholdNs = 1000000000ULL;
+
+static unsigned long long GetEglPresentMonotonicNs()
+{
+    struct timespec ts = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (unsigned long long)ts.tv_sec * 1000000000ULL +
+           (unsigned long long)ts.tv_nsec;
+}
 static EGLContext g_pendingDestroyedContext = EGL_NO_CONTEXT;
 static bool g_renderTraceInstalled = false;
 static bool g_postLoadCaptureWaitingLogged = false;
@@ -707,6 +717,21 @@ static bool AppendRenderTraceProgressDiagnostic()
 
 SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
 {
+    // Some Android resume paths retain the same EGLContext/EGLSurface handles,
+    // so eglMakeCurrent sees no binding change. Detect a long gap between
+    // successful presents and force the same safe native-frame recovery.
+    const unsigned long long presentNowNs = GetEglPresentMonotonicNs();
+    if (presentNowNs && g_lastSuccessfulPresentNs &&
+        presentNowNs > g_lastSuccessfulPresentNs &&
+        presentNowNs - g_lastSuccessfulPresentNs >= kResumePresentGapThresholdNs) {
+        const EGLContext currentContext = eglGetCurrentContext();
+        if (currentContext != EGL_NO_CONTEXT && surface != EGL_NO_SURFACE) {
+            SceneResolutionRedirectOnPresentationGap(
+                currentContext, surface,
+                (presentNowNs - g_lastSuccessfulPresentNs) / 1000000ULL);
+        }
+    }
+
     // If the game keeps its RenderWare scene target bound through presentation,
     // finish EASU+RCAS before the EGL surface is swapped.
     EndSceneResolutionRedirectAtFrameBoundary();
@@ -738,6 +763,7 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     SceneResolutionRedirectCapturePresentBoundary();
     EGLBoolean result = EglSwapBuffers(display, surface);
     if (result == EGL_TRUE) {
+        g_lastSuccessfulPresentNs = GetEglPresentMonotonicNs();
         SceneResolutionRedirectOnSuccessfulPresent();
     } else {
         const EGLint eglError = eglGetError();

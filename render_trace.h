@@ -16,3 +16,5 @@ void SceneResolutionRedirectOnEglContextDetaching(EGLContext context);
 void SceneResolutionRedirectOnEglSurfaceTransition(
     EGLContext context, EGLSurface previousSurface, EGLSurface newSurface);
 void SceneResolutionRedirectOnEglContextLost(EGLContext context);
+void SceneResolutionRedirectOnPresentationGap(
+    EGLContext context, EGLSurface surface, unsigned long long gapMs);

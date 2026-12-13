@@ -53,3 +53,16 @@ Follow-up candidate: d940bb1b5c989aa6f1f4ec48caef4a7471b95441
 The #681 guard was restored in TryRearmSceneResolutionRedirectForNextFrame(): FSR re-arm is allowed only when the previously presented frame has at least 12 triangle-family draws and at least 1,200 vertices. Low-geometry/loading/menu/UI frames remain native instead of blindly inheriting the last FSR redirect. This preserves the guarded FBO-0 context/surface/viewport checks, EGL resume native-present guard, and post-load shader initialization gate.
 
 This is intended to remove the later regression that dropped the stable #681 re-arm complexity test. CI cannot prove visual recovery; no additional device log is required for this candidate.
+
+
+PRESENT-GAP RESUME RECOVERY FOLLOW-UP
+Candidate: automatic recovery when EGL handles are reused
+
+SOURCE CHANGE
+1. Detect a gap of at least 1,000 ms between successful eglSwapBuffers calls. This covers Android resume paths where EGLContext and EGLSurface handles are reused and eglMakeCurrent therefore reports no binding transition.
+2. Reset the in-flight RenderWare scene redirect on the first present after that gap, while the owning context is current.
+3. Require three successful native presents before FSR redirection can rearm, both after explicit EGL surface/context rebinding and after a detected presentation gap.
+4. Keep the existing #681 gameplay re-arm gate, post-load initialization gate, and FSR processing path unchanged.
+
+SCOPE AND LIMIT
+This is a targeted recovery candidate for stale scene-frame state after Android pause/background/resume. The three native presents provide a short settling window for the replacement or resumed backbuffer. A long normal rendering stall can also trigger the same conservative native warmup; it does not disable FSR. CI still proves compilation only, not the result on the Vivo device. No additional device log is required.
