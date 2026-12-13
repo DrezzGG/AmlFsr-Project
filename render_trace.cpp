@@ -280,7 +280,6 @@ static volatile unsigned int g_gameplayGateEligibleFrames = 0;
 static volatile unsigned int g_gameplayGateRejectedFrames = 0;
 static volatile unsigned int g_sceneRedirectPresentLimitSkips = 0;
 static volatile unsigned int g_sceneRedirectPresentResets = 0;
-static volatile unsigned int g_sceneRedirectRearmGameplayGateSkips = 0;
 // Counts default-target rebinds kept inside the same redirected frame.
 static volatile unsigned int g_sceneRedirectBackbufferRebinds = 0;
 static GLuint g_sceneTargetFbo = 0;
@@ -3621,22 +3620,12 @@ static void TryRearmSceneResolutionRedirectForNextFrame()
         g_sceneRedirectActive || g_sceneRedirectConsumedForPresent)
         return;
 
-    // Re-evaluate the frame that was just presented. The initial backbuffer
-    // bind gate alone is insufficient: blindly re-arming here would keep FSR
-    // active through later loading/menu/UI frames after gameplay had once begun.
-    const unsigned int triangleFamilyDraws =
-        g_lastPresentedTriangleDrawCalls +
-        g_lastPresentedTriangleStripDrawCalls +
-        g_lastPresentedTriangleFanDrawCalls;
-    const unsigned long long triangleFamilyVertices =
-        g_lastPresentedTriangleVertices +
-        g_lastPresentedTriangleStripVertices +
-        g_lastPresentedTriangleFanVertices;
-    if (triangleFamilyDraws < 12 || triangleFamilyVertices < 1200) {
-        __sync_fetch_and_add(&g_sceneRedirectRearmGameplayGateSkips, 1u);
-        return;
-    }
-
+    // The first backbuffer activation is already protected by the gameplay
+    // complexity gate in GlBindFramebuffer. Once a valid gameplay frame has
+    // activated this redirect, do not reclassify every presented frame from
+    // its draw count: GTA can emit UI-only or low-geometry frames between scene
+    // submissions. Keep rearming while the same EGL context/surface, size and
+    // full-surface viewport remain valid; those checks below guard transitions.
     const EGLContext context = eglGetCurrentContext();
     if (context == EGL_NO_CONTEXT)
         return;
@@ -3943,11 +3932,10 @@ bool AppendRenderTraceDiagnostic()
     fprintf(f,"\n[FSR Output Temporal Signature]\n");
     fprintf(f,"Pixel readback: DISABLED in this performance capture after build #655 confirmed changing center-region hashes.\n");
     fprintf(f,"No synchronous glReadPixels probe is issued during gameplay in this build.\n");
-    fprintf(f,"Present-boundary re-arm: attempts=%u success=%u rejected=%u gameplay-gate-skips=%u\n",
+    fprintf(f,"Present-boundary re-arm: attempts=%u success=%u rejected=%u\n",
         __atomic_load_n(&g_sceneRedirectRearmAttempts, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectRearmSuccess, __ATOMIC_RELAXED),
-        __atomic_load_n(&g_sceneRedirectRearmRejected, __ATOMIC_RELAXED),
-        __atomic_load_n(&g_sceneRedirectRearmGameplayGateSkips, __ATOMIC_RELAXED));
+        __atomic_load_n(&g_sceneRedirectRearmRejected, __ATOMIC_RELAXED));
     fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
         __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
