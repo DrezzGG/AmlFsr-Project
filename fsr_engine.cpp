@@ -123,13 +123,13 @@ static void AppendFsrInitializationTiming(EGLContext context,
     if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) return;
     FILE* file = fopen(path, "a");
     if (!file) return;
-    fprintf(file, "\\n[FSR Initialization Timing]\\n");
-    fprintf(file, "EGL context: %p\\n", (void*)context);
-    fprintf(file, "Result: %s\\n", success ? "SUCCESS" : "FAILED");
-    fprintf(file, "EASU compile/link: %.3f ms\\n", (double)easuNs / 1000000.0);
-    fprintf(file, "RCAS compile/link: %.3f ms\\n", (double)rcasNs / 1000000.0);
-    fprintf(file, "Total FSR_Initialize: %.3f ms\\n", (double)totalNs / 1000000.0);
-    if (!success) fprintf(file, "Error: %s\\n", (error && error[0]) ? error : "unknown");
+    fprintf(file, "\n[FSR Initialization Timing]\n");
+    fprintf(file, "EGL context: %p\n", (void*)context);
+    fprintf(file, "Result: %s\n", success ? "SUCCESS" : "FAILED");
+    fprintf(file, "EASU compile/link: %.3f ms\n", (double)easuNs / 1000000.0);
+    fprintf(file, "RCAS compile/link: %.3f ms\n", (double)rcasNs / 1000000.0);
+    fprintf(file, "Total FSR_Initialize: %.3f ms\n", (double)totalNs / 1000000.0);
+    if (!success) fprintf(file, "Error: %s\n", (error && error[0]) ? error : "unknown");
     fflush(file);
     fclose(file);
 }
