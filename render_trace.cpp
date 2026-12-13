@@ -633,7 +633,9 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     return true;
 }
 
-static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame)
+static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame,
+    const char* failureError, bool fallbackAttempted,
+    GLenum fallbackReadStatus, GLenum fallbackDrawStatus)
 {
     char path[1200] = {};
     if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path)))
@@ -643,7 +645,6 @@ static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame)
     if (!file)
         return;
 
-    const char* error = FSR_GetLastError();
     fprintf(file, "\n[FSR Scene Processing Failure]\n");
     fprintf(file, "EGL context=%p surface=%p current-context=%p\n",
         (void*)frame.context, (void*)frame.surface, (void*)eglGetCurrentContext());
@@ -656,8 +657,10 @@ static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame)
         __atomic_load_n(&g_sceneRedirectDrawVertices, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectClearCalls, __ATOMIC_RELAXED));
     fprintf(file, "FSR_GetLastError: %s\n",
-        (error && error[0]) ? error : "no error detail supplied");
-    fprintf(file, "Fallback: linear color blit attempted\n");
+        (failureError && failureError[0]) ? failureError : "no error detail supplied");
+    fprintf(file, "Fallback: %s (read status=0x%X draw status=0x%X)\n",
+        fallbackAttempted ? "linear color blit attempted" : "skipped: incomplete framebuffer",
+        (unsigned int)fallbackReadStatus, (unsigned int)fallbackDrawStatus);
     fflush(file);
     fclose(file);
 }
@@ -704,14 +707,22 @@ static void EndSceneResolutionRedirect()
         g_sceneBlitFramebuffer = (PFN_DREZZ_SCENE_BLITFRAMEBUFFER)eglGetProcAddress("glBlitFramebuffer");
     bool depthCopied = false;
     if (g_sceneBlitFramebuffer) {
-        g_sceneBlitFramebuffer(0, 0, frame.lowWidth, frame.lowHeight,
-            0, 0, frame.width, frame.height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-        const GLenum depthBlitError = glGetError();
-        depthCopied = depthBlitError == GL_NO_ERROR;
-        if (!depthCopied) {
-            logger->Error("[AML FSR] Scene depth upscale blit failed: GL=0x%X; color FSR will continue",
-                (unsigned int)depthBlitError);
-            while (glGetError() != GL_NO_ERROR) {}
+        const GLenum depthReadStatus = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+        const GLenum depthDrawStatus = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+        if (depthReadStatus == GL_FRAMEBUFFER_COMPLETE &&
+            depthDrawStatus == GL_FRAMEBUFFER_COMPLETE) {
+            g_sceneBlitFramebuffer(0, 0, frame.lowWidth, frame.lowHeight,
+                0, 0, frame.width, frame.height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+            const GLenum depthBlitError = glGetError();
+            depthCopied = depthBlitError == GL_NO_ERROR;
+            if (!depthCopied) {
+                logger->Error("[AML FSR] Scene depth upscale blit failed: GL=0x%X; color FSR will continue",
+                    (unsigned int)depthBlitError);
+                while (glGetError() != GL_NO_ERROR) {}
+            }
+        } else {
+            logger->Error("[AML FSR] Scene depth blit skipped: read FBO status=0x%X draw FBO status=0x%X",
+                (unsigned int)depthReadStatus, (unsigned int)depthDrawStatus);
         }
     } else {
         logger->Error("[AML FSR] glBlitFramebuffer unavailable; scene depth remains native target data");
@@ -729,22 +740,46 @@ static void EndSceneResolutionRedirect()
         __sync_fetch_and_add(&g_sceneRedirectFsrCompleted, 1u);
     } else {
         __sync_fetch_and_add(&g_sceneRedirectFsrFailed, 1u);
-        // Preserve the exact compute/pipeline error before fallback GL work can
-        // change driver error state or any later operation updates FSR's message.
-        AppendSceneFsrFailureDiagnostic(frame);
-        // Preserve a visible frame if EASU/RCAS fails after scene rendering.
+        // Preserve the FSR error before the fallback path performs GL calls.
+        char failureError[512] = {};
+        snprintf(failureError, sizeof(failureError), "%s", FSR_GetLastError());
+        bool fallbackAttempted = false;
+        GLenum fallbackReadStatus = GL_FRAMEBUFFER_UNSUPPORTED;
+        GLenum fallbackDrawStatus = GL_FRAMEBUFFER_UNSUPPORTED;
+
+        // Preserve a visible frame only when both endpoints are still complete.
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_sceneTargetFbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
         if (!g_sceneBlitFramebuffer)
             g_sceneBlitFramebuffer = (PFN_DREZZ_SCENE_BLITFRAMEBUFFER)eglGetProcAddress("glBlitFramebuffer");
         if (g_sceneBlitFramebuffer) {
-            g_sceneBlitFramebuffer(0, 0, frame.lowWidth, frame.lowHeight,
-                                   0, 0, frame.width, frame.height,
-                                   GL_COLOR_BUFFER_BIT, GL_LINEAR);
-            __sync_fetch_and_add(&g_sceneRedirectLinearFallback, 1u);
+            fallbackReadStatus = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+            fallbackDrawStatus = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+            if (fallbackReadStatus == GL_FRAMEBUFFER_COMPLETE &&
+                fallbackDrawStatus == GL_FRAMEBUFFER_COMPLETE) {
+                g_sceneBlitFramebuffer(0, 0, frame.lowWidth, frame.lowHeight,
+                                       0, 0, frame.width, frame.height,
+                                       GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                const GLenum fallbackError = glGetError();
+                fallbackAttempted = true;
+                if (fallbackError == GL_NO_ERROR) {
+                    __sync_fetch_and_add(&g_sceneRedirectLinearFallback, 1u);
+                } else {
+                    logger->Error("[AML FSR] Linear fallback blit failed: GL=0x%X",
+                        (unsigned int)fallbackError);
+                    while (glGetError() != GL_NO_ERROR) {}
+                }
+            } else {
+                logger->Error("[AML FSR] Linear fallback skipped: read FBO status=0x%X draw FBO status=0x%X",
+                    (unsigned int)fallbackReadStatus, (unsigned int)fallbackDrawStatus);
+            }
         }
+        AppendSceneFsrFailureDiagnostic(frame, failureError, fallbackAttempted,
+            fallbackReadStatus, fallbackDrawStatus);
         logger->Error("[AML FSR] Scene upscaling failed; linear framebuffer fallback %s: %s",
-            g_sceneBlitFramebuffer ? "attempted" : "unavailable", FSR_GetLastError());
+            fallbackAttempted ? "attempted" :
+                (g_sceneBlitFramebuffer ? "skipped (incomplete FBO)" : "unavailable"),
+            failureError);
     }
 
     __atomic_store_n(&g_sceneLastCompletedDestinationFbo, frame.drawFbo, __ATOMIC_RELAXED);
