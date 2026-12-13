@@ -500,20 +500,10 @@ static bool IsSceneRedirectTargetValid(EGLContext context,
         glIsRenderbuffer(g_sceneTargetDepthStencil) != GL_TRUE)
         return false;
 
-    GLint oldActive = GL_TEXTURE0, oldTexture = 0, oldRenderbuffer = 0;
-    GLint oldRead = 0, oldDraw = 0;
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &oldActive);
+    GLint oldRenderbuffer = 0, oldRead = 0, oldDraw = 0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDraw);
     glGetIntegerv(GL_RENDERBUFFER_BINDING, &oldRenderbuffer);
-
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
-    glBindTexture(GL_TEXTURE_2D, g_sceneTargetTexture);
-    GLint textureWidth = 0, textureHeight = 0, textureFormat = 0;
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &textureWidth);
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &textureHeight);
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &textureFormat);
 
     glBindRenderbuffer(GL_RENDERBUFFER, g_sceneTargetDepthStencil);
     GLint depthWidth = 0, depthHeight = 0, depthFormat = 0;
@@ -539,14 +529,14 @@ static bool IsSceneRedirectTargetValid(EGLContext context,
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldRead);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDraw);
     glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)oldRenderbuffer);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
-    glActiveTexture((GLenum)oldActive);
 
+    // GLES on Android does not expose glGetTexLevelParameteriv as a linkable
+    // entry point. The texture identity is checked through the attachment;
+    // FBO completeness plus the depth attachment dimensions/format validate
+    // the live private target without non-portable texture-level queries.
     return status == GL_FRAMEBUFFER_COMPLETE &&
         colorType == GL_TEXTURE && colorName == (GLint)g_sceneTargetTexture &&
         depthType == GL_RENDERBUFFER && depthName == (GLint)g_sceneTargetDepthStencil &&
-        textureWidth == lowWidth && textureHeight == lowHeight &&
-        textureFormat == GL_RGBA8 &&
         depthWidth == lowWidth && depthHeight == lowHeight &&
         depthFormat == GL_DEPTH_COMPONENT24;
 }
