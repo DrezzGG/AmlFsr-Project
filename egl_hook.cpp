@@ -108,7 +108,7 @@ static bool g_contextProbeDone = false;
 static EGLContext g_lastObservedContext = EGL_NO_CONTEXT;
 static EGLContext g_pendingDestroyedContext = EGL_NO_CONTEXT;
 static bool g_renderTraceInstalled = false;
-static const unsigned int kRenderTraceCaptureFrames = 600;
+static const unsigned int kRenderTraceCaptureFrames = 240;
 static unsigned int g_presentedFrames = 0;
 static bool g_traceSnapshotWritten = false;
 static int g_logSaveState = 0;
@@ -699,7 +699,8 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     }
 
     if(captureBoundary)RenderTraceOnSwapBegin(display,surface);
-    DrawDiagnosticStatusOverlay(display, surface);
+    // Disabled in the performance diagnostic build: the old status overlay
+    // issued hundreds of scissored clears per presented frame.
     SceneResolutionRedirectCapturePresentBoundary();
     EGLBoolean result = EglSwapBuffers(display, surface);
     if (result == EGL_TRUE) SceneResolutionRedirectOnSuccessfulPresent();
