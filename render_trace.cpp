@@ -3230,17 +3230,58 @@ static RenderTargetInfo* FindRecordedRenderTarget(uintptr_t object)
 static void TryRearmSceneResolutionRedirectForNextFrame()
 {
     if (!kEnableSceneRedirectForDiagnosticBuild ||
-        g_sceneRedirectActive || g_sceneRedirectConsumedForPresent ||
-        !g_sceneCandidateRwTarget || !g_sceneCandidateFbo ||
-        g_sceneCandidateContext == EGL_NO_CONTEXT)
+        g_sceneRedirectActive || g_sceneRedirectConsumedForPresent)
         return;
 
     const EGLContext context = eglGetCurrentContext();
-    if (context == EGL_NO_CONTEXT || context != g_sceneCandidateContext)
+    if (context == EGL_NO_CONTEXT)
         return;
 
-    // Only reuse the target while RenderQueue still owns the verified native
-    // backTarget. A stale candidate or a menu/composition FBO must stay native.
+    // The device trace shows that the verified gameplay redirect can target
+    // EGL's default framebuffer (FBO 0), while the old re-arm path only reused
+    // a non-zero RenderWare candidate FBO. That left the default-backbuffer
+    // path dependent on another game bind command and caused long gaps between
+    // processed frames. Re-arm FBO 0 only when the exact context, surface,
+    // dimensions, and full-surface viewport still match the last completed
+    // redirect. This avoids redirecting menus or unrelated composition passes.
+    const SceneRedirectFrame& previousFrame = g_sceneFrame;
+    if (__atomic_load_n(&g_sceneLastCompletedDestinationFbo, __ATOMIC_RELAXED) == 0 &&
+        previousFrame.context == context &&
+        previousFrame.surface != EGL_NO_SURFACE &&
+        eglGetCurrentSurface(EGL_DRAW) == previousFrame.surface &&
+        previousFrame.width > 0 && previousFrame.height > 0) {
+        EGLint surfaceWidth = 0, surfaceHeight = 0;
+        const EGLDisplay display = eglGetCurrentDisplay();
+        GLint drawFbo = -1, viewport[4] = {};
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        const bool surfaceMatches = display != EGL_NO_DISPLAY &&
+            eglQuerySurface(display, previousFrame.surface, EGL_WIDTH, &surfaceWidth) &&
+            eglQuerySurface(display, previousFrame.surface, EGL_HEIGHT, &surfaceHeight) &&
+            surfaceWidth == previousFrame.width &&
+            surfaceHeight == previousFrame.height;
+        const bool backbufferMatches = surfaceMatches && drawFbo == 0 &&
+            viewport[0] == 0 && viewport[1] == 0 &&
+            viewport[2] == previousFrame.width &&
+            viewport[3] == previousFrame.height;
+        if (backbufferMatches) {
+            __sync_fetch_and_add(&g_sceneRedirectRearmAttempts, 1u);
+            if (BeginSceneResolutionRedirectForRenderTarget(GL_FRAMEBUFFER, 0,
+                    previousFrame.width, previousFrame.height)) {
+                __sync_fetch_and_add(&g_sceneRedirectRearmSuccess, 1u);
+            } else {
+                __sync_fetch_and_add(&g_sceneRedirectRearmRejected, 1u);
+            }
+            return;
+        }
+    }
+
+    // Fallback for RenderWare-owned non-zero scene targets. Only reuse the
+    // target while RenderQueue still owns the verified native backTarget.
+    if (!g_sceneCandidateRwTarget || !g_sceneCandidateFbo ||
+        g_sceneCandidateContext != context)
+        return;
+
     const uintptr_t selectedTarget = GetRenderTargetForCurrentGlThread();
     const uintptr_t nativeBackTarget = ReadAltBackTargetGlobal();
     if (!g_renderThreadTargetKnown ||
