@@ -7,6 +7,7 @@ void InstallRenderWareTraceHooks(void* gameHandle);
 // 0=idle, 1=collecting gameplay log, 2=log snapshot finished.
 void SetRenderTraceStatus(int status);
 void EndSceneResolutionRedirectAtFrameBoundary();
+void SceneResolutionRedirectCapturePresentBoundary();
 void SceneResolutionRedirectOnSuccessfulPresent();
 void RenderTraceOnSwapBegin(EGLDisplay display,EGLSurface surface);
 void RenderTraceOnSwapEnd(bool success);
