@@ -955,14 +955,14 @@ void SceneResolutionRedirectOnEglSurfaceTransition(
     if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
         FILE* file = fopen(path, "a");
         if (file) {
-            fprintf(file, "\\n[EGL Draw Surface Transition]\\n");
-            fprintf(file, "Context: %p\\nPrevious draw surface: %p\\nNew draw surface: %p\\n",
+            fprintf(file, "\n[EGL Draw Surface Transition]\n");
+            fprintf(file, "Context: %p\nPrevious draw surface: %p\nNew draw surface: %p\n",
                 (void*)context, (void*)previousSurface, (void*)newSurface);
-            fprintf(file, "Active scene redirect aborted: %s\\n",
+            fprintf(file, "Active scene redirect aborted: %s\n",
                 abortedRedirect ? "YES" : "NO");
-            fprintf(file, "Total surface transitions: %u\\n",
+            fprintf(file, "Total surface transitions: %u\n",
                 __atomic_load_n(&g_sceneEglSurfaceTransitions, __ATOMIC_RELAXED));
-            fprintf(file, "Aborted redirects on surface transition: %u\\n",
+            fprintf(file, "Aborted redirects on surface transition: %u\n",
                 __atomic_load_n(&g_sceneSurfaceTransitionAborts, __ATOMIC_RELAXED));
             fflush(file);
             fclose(file);
@@ -3895,7 +3895,7 @@ bool AppendRenderTraceDiagnostic()
         fprintf(f,"No successful-present framebuffer snapshot captured after FSR completion.\n");
     }
 
-    fprintf(f,"\\n[Native Main Frame Boundaries - GTA SA 2.00]\n");
+    fprintf(f,"\n[Native Main Frame Boundaries - GTA SA 2.00]\n");
     fprintf(f,"Idle symbol=%p hook=%s calls=%u\n",
         (void*)g_idleSymbolAddress, g_idleHookInstalled ? "INSTALLED" : "FAILED",
         __atomic_load_n(&g_idleCalls, __ATOMIC_RELAXED));
@@ -4166,7 +4166,7 @@ bool AppendRenderTraceDiagnostic()
         (void*)__atomic_load_n(&g_graphicsThreadExitSurface, __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_graphicsThreadExitCaller, __ATOMIC_RELAXED));
     fprintf(f,"Command counts by ID (ID/name/count):\n");    fprintf(f,"[Native RenderQueue Draw Command Hooks]\n");
-    fprintf(f,"rqDrawIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\\n",
+    fprintf(f,"rqDrawIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\n",
         (void*)g_rqDrawIndexedSymbolAddress, g_rqDrawIndexedHookAttempted ? "YES" : "NO",
         g_rqDrawIndexedHookInstalled ? "YES" : "NO",
         __atomic_load_n(&g_rqDrawIndexedCommandCalls, __ATOMIC_RELAXED),
@@ -4177,7 +4177,7 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_rqDrawIndexedPayload[2], __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawIndexedPayload[3], __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_rqDrawIndexedLastCaller, __ATOMIC_RELAXED));
-    fprintf(f,"rqDrawNonIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\\n",
+    fprintf(f,"rqDrawNonIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\n",
         (void*)g_rqDrawNonIndexedSymbolAddress, g_rqDrawNonIndexedHookAttempted ? "YES" : "NO",
         g_rqDrawNonIndexedHookInstalled ? "YES" : "NO",
         __atomic_load_n(&g_rqDrawNonIndexedCommandCalls, __ATOMIC_RELAXED),
