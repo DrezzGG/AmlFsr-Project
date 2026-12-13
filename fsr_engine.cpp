@@ -93,6 +93,9 @@ static GLuint g_outputTexture = 0;
 static GLuint g_outputFramebuffer = 0;
 static int g_outputWidth = 0;
 static int g_outputHeight = 0;
+static GLint g_maxTextureSize = 0;
+static unsigned int g_programValidationCountdown = 0;
+static const unsigned int kProgramValidationInterval = 240;
 static bool g_initialized = false;
 static EGLContext g_initializedContext = EGL_NO_CONTEXT;
 static char g_lastError[256] = "FSR compute pipeline not initialized";
@@ -234,6 +237,8 @@ bool FSR_Initialize()
         g_easuProgram = g_rcasProgram = g_constantsBuffer = 0;
         g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
         g_outputWidth = g_outputHeight = 0;
+        g_maxTextureSize = 0;
+        g_programValidationCountdown = 0;
         g_initialized = false;
         g_initializedContext = EGL_NO_CONTEXT;
     }
@@ -247,6 +252,16 @@ bool FSR_Initialize()
         SetError("OpenGL ES 3.2 is required; compute pipeline was not initialized");
         return false;
     }
+
+    GLint maxTextureSize = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    if (maxTextureSize <= 0)
+    {
+        SetError("Could not query GL_MAX_TEXTURE_SIZE during initialization");
+        return false;
+    }
+    g_maxTextureSize = maxTextureSize;
+    g_programValidationCountdown = 0;
 
     g_easuProgram = CompileComputeProgram(kFsrEasuComputeShader, "EASU");
     if (!g_easuProgram) return false;
@@ -432,6 +447,8 @@ void FSR_Shutdown()
     g_intermediateTexture = g_outputTexture = g_outputFramebuffer = 0;
     g_constantsBuffer = g_easuProgram = g_rcasProgram = 0;
     g_outputWidth = g_outputHeight = 0;
+    g_maxTextureSize = 0;
+    g_programValidationCountdown = 0;
     g_initialized = false;
     g_initializedContext = EGL_NO_CONTEXT;
 }
@@ -471,8 +488,7 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
         return false;
     }
 
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    const GLint maxTextureSize = g_maxTextureSize;
     if (maxTextureSize <= 0 || sourceWidth > maxTextureSize ||
         sourceHeight > maxTextureSize || outputWidth > maxTextureSize ||
         outputHeight > maxTextureSize)
@@ -485,6 +501,11 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     // framebuffer is name 0 and is a valid destination for presentation.
     if (!EnsureOutputTargets(outputWidth, outputHeight)) return false;
 
+    // Program link status is verified during initialization. Recheck periodically
+    // to detect rare EGL context/name reuse without stalling every rendered frame.
+    ++g_programValidationCountdown;
+    if (g_programValidationCountdown >= kProgramValidationInterval) {
+        g_programValidationCountdown = 0;
     // Validate both compute programs before touching caller GL state. A rare
     // context transition/context-name reuse can leave the cached C++ context
     // pointer unchanged while the underlying GL program objects are no longer
@@ -547,6 +568,7 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
         }
         logger->Info("[FSR] Cached EASU/RCAS objects rebuilt successfully in current EGL context");
     }
+    }
 
     if (sourceTexture == g_intermediateTexture || sourceTexture == g_outputTexture) {
         SetError("FSR source texture aliases an internal pipeline texture");
@@ -601,29 +623,21 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     glGetIntegerv(GL_SCISSOR_BOX, oldScissorBox);
     glGetIntegerv(GL_UNIFORM_BUFFER_BINDING, &oldGenericUbo);
     glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, 0, &oldIndexedUbo);
-    CheckPipelineStage("query GL_UNIFORM_BUFFER_BINDING");
     glGetIntegeri_v(GL_IMAGE_BINDING_NAME, 2, &oldImageName);
-    CheckPipelineStage("query GL_IMAGE_BINDING_NAME");
     glGetIntegeri_v(GL_IMAGE_BINDING_LEVEL, 2, &oldImageLevel);
-    CheckPipelineStage("query GL_IMAGE_BINDING_LEVEL");
     glGetIntegeri_v(GL_IMAGE_BINDING_LAYERED, 2, &oldImageLayered);
-    CheckPipelineStage("query GL_IMAGE_BINDING_LAYERED");
     glGetIntegeri_v(GL_IMAGE_BINDING_LAYER, 2, &oldImageLayer);
-    CheckPipelineStage("query GL_IMAGE_BINDING_LAYER");
     glGetIntegeri_v(GL_IMAGE_BINDING_ACCESS, 2, &oldImageAccess);
-    CheckPipelineStage("query GL_IMAGE_BINDING_ACCESS");
     glGetIntegeri_v(GL_IMAGE_BINDING_FORMAT, 2, &oldImageFormat);
-    CheckPipelineStage("query GL_IMAGE_BINDING_FORMAT");
     // In OpenGL ES, query the sampler bound to the active texture unit
     // with glGetIntegerv. The indexed glGetIntegeri_v form is rejected by
     // some GLES drivers (including PowerVR) with GL_INVALID_ENUM.
     glActiveTexture(GL_TEXTURE1);
     glGetIntegerv(GL_SAMPLER_BINDING, &oldSamplerUnit1);
-    CheckPipelineStage("query GL_SAMPLER_BINDING on active texture unit 1");
+    CheckPipelineStage("capture GL state");
     // The host game may have a sampler object bound to unit 1. Sampler objects
     // override texture parameters, so detach it while FSR samples its inputs.
     glBindSampler(1, 0);
-    CheckPipelineStage("detach sampler unit 1");
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
     glBindTexture(GL_TEXTURE_2D, sourceTexture);
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &oldMinFilter);
@@ -648,33 +662,11 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     // Pass 1: AMD EASU edge-adaptive spatial upsampling.
     const uint64_t easuStartNs = FSR_MonotonicNs();
     glUseProgram(g_easuProgram);
-    GLint boundEasuProgram = 0;
-    glGetIntegerv(GL_CURRENT_PROGRAM, &boundEasuProgram);
-    GLenum useProgramError = glGetError();
-    if (useProgramError != GL_NO_ERROR && firstPipelineError == GL_NO_ERROR) {
-        firstPipelineError = useProgramError;
-        snprintf(firstPipelineStage, sizeof(firstPipelineStage), "EASU glUseProgram");
-    }
-    if ((GLuint)boundEasuProgram != g_easuProgram && firstPipelineError == GL_NO_ERROR) {
-        firstPipelineError = GL_INVALID_OPERATION;
-        snprintf(firstPipelineStage, sizeof(firstPipelineStage), "EASU program bind verification");
-    }
-    if (useProgramError != GL_NO_ERROR || (GLuint)boundEasuProgram != g_easuProgram) {
-        char message[192] = {};
-        snprintf(message, sizeof(message),
-            "EASU bind check failed after prevalidation: id=%u current=%d GL=0x%X",
-            (unsigned int)g_easuProgram, boundEasuProgram,
-            (unsigned int)useProgramError);
-        SetError(message);
-    }
     glBindTexture(GL_TEXTURE_2D, sourceTexture);
-    CheckPipelineStage("EASU bind source texture");
     glBindImageTexture(2, g_intermediateTexture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-    CheckPipelineStage("EASU bind output image");
     glDispatchCompute(groupsX, groupsY, 1);
-    CheckPipelineStage("EASU glDispatchCompute");
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
-    CheckPipelineStage("EASU glMemoryBarrier");
+    CheckPipelineStage("EASU dispatch and barrier");
     easuSubmitNs = FSR_MonotonicNs() - easuStartNs;
 
     // Pass 2: AMD RCAS contrast-adaptive sharpening, writing to a distinct target.
