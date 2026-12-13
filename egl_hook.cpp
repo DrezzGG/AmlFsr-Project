@@ -167,13 +167,14 @@ static void DrawDiagnosticStatusOverlay(EGLDisplay display, EGLSurface surface)
     const int boxHeight = textHeight + pad * 2;
     if (left + boxWidth >= width || top + boxHeight >= height) return;
 
-    GLint oldFbo = 0, oldScissor[4] = {}, oldClearColorMask[4] = {};
+    GLint oldFbo = 0, oldScissor[4] = {};
+    GLboolean oldColorMask[4] = {};
     GLfloat oldClearColor[4] = {};
     const GLboolean oldScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldFbo);
     glGetIntegerv(GL_SCISSOR_BOX, oldScissor);
     glGetFloatv(GL_COLOR_CLEAR_VALUE, oldClearColor);
-    glGetBooleanv(GL_COLOR_WRITEMASK, (GLboolean*)oldClearColorMask);
+    glGetBooleanv(GL_COLOR_WRITEMASK, oldColorMask);
 
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glEnable(GL_SCISSOR_TEST);
@@ -199,8 +200,8 @@ static void DrawDiagnosticStatusOverlay(EGLDisplay display, EGLSurface surface)
         }
     }
 
-    glColorMask(oldClearColorMask[0], oldClearColorMask[1],
-                oldClearColorMask[2], oldClearColorMask[3]);
+    glColorMask(oldColorMask[0], oldColorMask[1],
+                oldColorMask[2], oldColorMask[3]);
     glClearColor(oldClearColor[0], oldClearColor[1], oldClearColor[2], oldClearColor[3]);
     glScissor(oldScissor[0], oldScissor[1], oldScissor[2], oldScissor[3]);
     if (!oldScissorEnabled) glDisable(GL_SCISSOR_TEST);
