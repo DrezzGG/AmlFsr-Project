@@ -206,6 +206,12 @@ struct SceneRedirectFrame {
     int width, height, lowWidth, lowHeight;
     GLint drawFbo, readFbo;
     GLint capturedDrawFbo;
+    // Freeze RenderWare target identity when this scene redirect begins.
+    uintptr_t capturedRwTarget;
+    uintptr_t capturedNativeBackTarget;
+    GLuint capturedCandidateFbo;
+    EGLContext capturedCandidateContext;
+    int capturedCandidateWidth, capturedCandidateHeight;
     bool destinationRetargeted;
     char destinationResolveReason[96];
     GLint viewport[4], scissor[4];
@@ -614,6 +620,12 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     frame.lowHeight = lowHeight;
     frame.drawFbo = drawFbo;
     frame.capturedDrawFbo = drawFbo;
+    frame.capturedRwTarget = g_sceneCandidateRwTarget;
+    frame.capturedNativeBackTarget = ReadAltBackTargetGlobal();
+    frame.capturedCandidateFbo = g_sceneCandidateFbo;
+    frame.capturedCandidateContext = g_sceneCandidateContext;
+    frame.capturedCandidateWidth = g_sceneCandidateWidth;
+    frame.capturedCandidateHeight = g_sceneCandidateHeight;
     frame.destinationRetargeted = false;
     frame.readFbo = readFbo;
     memcpy(frame.viewport, viewport, sizeof(viewport));
@@ -3423,23 +3435,26 @@ static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
         return original;
     }
 
-    const uintptr_t candidateTarget = g_sceneCandidateRwTarget;
-    const uintptr_t nativeBackTarget = ReadAltBackTargetGlobal();
+    // Use the identity frozen when this redirect began. A later target bind
+    // must not overwrite the candidate for an in-flight scene.
+    const uintptr_t candidateTarget = frame.capturedRwTarget;
+    const uintptr_t nativeBackTarget = frame.capturedNativeBackTarget;
+    const GLuint capturedCandidateFbo = frame.capturedCandidateFbo;
     if (!candidateTarget || candidateTarget != nativeBackTarget ||
-        g_sceneCandidateContext != frame.context ||
-        !g_sceneCandidateFbo || g_sceneCandidateFbo == original) {
+        frame.capturedCandidateContext != frame.context ||
+        !capturedCandidateFbo || capturedCandidateFbo == original) {
         snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
-            "candidate rejected: saved target is not current native backTarget");
+            "frame snapshot rejected: target/FBO/context identity invalid at redirect start");
         return original;
     }
-    if (g_sceneCandidateWidth != frame.width ||
-        g_sceneCandidateHeight != frame.height) {
+    if (frame.capturedCandidateWidth != frame.width ||
+        frame.capturedCandidateHeight != frame.height) {
         snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
             "candidate rejected: saved target dimensions do not match scene");
         return original;
     }
 
-    const GLuint candidate = g_sceneCandidateFbo;
+    const GLuint candidate = capturedCandidateFbo;
     if (glIsFramebuffer(candidate) != GL_TRUE) {
         snprintf(frame.destinationResolveReason, sizeof(frame.destinationResolveReason),
             "candidate rejected: saved RenderWare FBO no longer exists");
@@ -3458,7 +3473,7 @@ static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
             (unsigned int)originalStatus, candidate,
             (unsigned int)candidateStatus, candidateObservedBinding,
             candidateRestoredBinding, (void*)candidateTarget,
-            g_sceneCandidateWidth, g_sceneCandidateHeight);
+            frame.capturedCandidateWidth, frame.capturedCandidateHeight);
         return original;
     }
 
