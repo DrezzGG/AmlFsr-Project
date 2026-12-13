@@ -108,13 +108,92 @@ static bool g_contextProbeDone = false;
 static EGLContext g_lastObservedContext = EGL_NO_CONTEXT;
 static EGLContext g_pendingDestroyedContext = EGL_NO_CONTEXT;
 static bool g_renderTraceInstalled = false;
-static const unsigned int kRenderTraceCaptureFrames = 240;
+static const unsigned int kRenderTraceCaptureFrames = 900;
 static unsigned int g_presentedFrames = 0;
 static bool g_traceSnapshotWritten = false;
 static int g_logSaveState = 0;
 static bool g_fsrSelfTestDone = false;
 static bool g_fsrSelfTestPassed = false;
 static char g_fsrSelfTestDetails[256] = "NOT RUN";
+
+static unsigned int g_eglLifecycleEventCount = 0;
+static unsigned int g_diagnosticCheckpointCount = 0;
+
+static unsigned long long DiagnosticMonotonicTimestampNs()
+{
+    struct timespec ts = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (unsigned long long)ts.tv_sec * 1000000000ULL +
+           (unsigned long long)ts.tv_nsec;
+}
+
+static void AppendEglLifecycleEvent(
+    EGLContext previousContext, EGLSurface previousDraw, EGLSurface previousRead,
+    EGLContext currentContext, EGLSurface currentDraw, EGLSurface currentRead)
+{
+    if (previousContext == currentContext &&
+        previousDraw == currentDraw && previousRead == currentRead)
+        return;
+
+    const char* eventName = "EGL_STATE_TRANSITION";
+    if (previousContext != EGL_NO_CONTEXT && currentContext == EGL_NO_CONTEXT)
+        eventName = "EGL_CONTEXT_DETACH";
+    else if (previousContext == EGL_NO_CONTEXT && currentContext != EGL_NO_CONTEXT)
+        eventName = "EGL_CONTEXT_ATTACH";
+    else if (previousContext != currentContext)
+        eventName = "EGL_CONTEXT_SWITCH";
+    else if (previousDraw != currentDraw || previousRead != currentRead)
+        eventName = "EGL_SURFACE_SWITCH";
+
+    char path[1200] = {};
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path)))
+        return;
+    FILE* file = fopen(path, "a");
+    if (!file) return;
+
+    const unsigned long long timestampNs = DiagnosticMonotonicTimestampNs();
+    fprintf(file, "\n[EGL Lifecycle Event]\n");
+    fprintf(file, "Event: %s\n", eventName);
+    fprintf(file, "Monotonic timestamp ns: %llu\n", timestampNs);
+    fprintf(file, "Thread ID: %ld\n", (long)syscall(__NR_gettid));
+    fprintf(file, "Previous context: %p draw=%p read=%p\n",
+        (void*)previousContext, (void*)previousDraw, (void*)previousRead);
+    fprintf(file, "Current context: %p draw=%p read=%p\n",
+        (void*)currentContext, (void*)currentDraw, (void*)currentRead);
+    fprintf(file, "Successful presents since plugin load: %u\n", g_presentedFrames);
+    fprintf(file, "Detailed render snapshot already complete: %s\n",
+        g_traceSnapshotWritten ? "YES" : "NO");
+    const bool flushOk = fflush(file) == 0;
+    const int closeResult = fclose(file);
+    if (flushOk && closeResult == 0)
+        ++g_eglLifecycleEventCount;
+    else if (logger)
+        logger->Error("[AML FSR] EGL lifecycle diagnostic write failed: flush=%s close=%d errno=%d",
+            flushOk ? "OK" : "FAILED", closeResult, errno);
+}
+
+static void AppendDiagnosticCheckpoint()
+{
+    char path[1200] = {};
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path)))
+        return;
+    FILE* file = fopen(path, "a");
+    if (!file) return;
+
+    fprintf(file, "\n[Diagnostic Capture Checkpoint]\n");
+    fprintf(file, "Successful presents: %u / %u\n",
+        g_presentedFrames, kRenderTraceCaptureFrames);
+    fprintf(file, "Monotonic timestamp ns: %llu\n",
+        DiagnosticMonotonicTimestampNs());
+    fprintf(file, "Current EGL context: %p draw surface: %p\n",
+        (void*)eglGetCurrentContext(), (void*)eglGetCurrentSurface(EGL_DRAW));
+    fprintf(file, "EGL lifecycle events recorded: %u\n", g_eglLifecycleEventCount);
+    const bool flushOk = fflush(file) == 0;
+    const int closeResult = fclose(file);
+    if (flushOk && closeResult == 0)
+        ++g_diagnosticCheckpointCount;
+}
+
 
 static EGLint g_presentSurfaceWidth = 0, g_presentSurfaceHeight = 0;
 static GLint g_presentDrawFbo = -1, g_presentReadFbo = -1;
@@ -125,304 +204,6 @@ static GLint g_presentRedBits = -1, g_presentGreenBits = -1;
 static GLint g_presentBlueBits = -1, g_presentAlphaBits = -1;
 static GLint g_presentDepthBits = -1, g_presentStencilBits = -1;
 static GLenum g_presentGlError = GL_NO_ERROR;
-// Completion text is shown once after the capture is finalized; never issue
-// permanent diagnostic GL clears on every gameplay frame.
-static bool g_diagnosticCompletionOverlayPresented = false;
-static unsigned long long g_lastPresentTimestampNs = 0;
-static unsigned long long g_presentIntervalTotalNs = 0;
-static unsigned long long g_presentIntervalMinNs = 0;
-static unsigned long long g_presentIntervalMaxNs = 0;
-static unsigned int g_presentIntervalSamples = 0;
-static unsigned int g_presentIntervalsOver33Ms = 0;
-static unsigned int g_presentIntervalsOver50Ms = 0;
-static unsigned int g_presentIntervalsOver100Ms = 0;
-
-static unsigned long long GetPresentMonotonicNs()
-{
-    struct timespec ts = {};
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (unsigned long long)ts.tv_sec * 1000000000ULL +
-           (unsigned long long)ts.tv_nsec;
-}
-
-static void RecordSuccessfulPresentInterval()
-{
-    const unsigned long long now = GetPresentMonotonicNs();
-    if (!now) return;
-    if (g_lastPresentTimestampNs && now >= g_lastPresentTimestampNs) {
-        const unsigned long long delta = now - g_lastPresentTimestampNs;
-        if (g_presentIntervalSamples == 0 || delta < g_presentIntervalMinNs)
-            g_presentIntervalMinNs = delta;
-        if (delta > g_presentIntervalMaxNs) g_presentIntervalMaxNs = delta;
-        g_presentIntervalTotalNs += delta;
-        ++g_presentIntervalSamples;
-        if (delta > 33333333ULL) ++g_presentIntervalsOver33Ms;
-        if (delta > 50000000ULL) ++g_presentIntervalsOver50Ms;
-        if (delta > 100000000ULL) ++g_presentIntervalsOver100Ms;
-    }
-    g_lastPresentTimestampNs = now;
-}
-
-
-// Draw a persistent diagnostic label directly onto the presented game frame.
-// Uses scissored color clears, so it does not depend on GTA HUD symbols/fonts.
-static unsigned char DiagnosticGlyphRow(char c, int row)
-{
-    static const unsigned char glyphs[][7] = {
-        {14,17,17,31,17,17,17}, // a
-        {30,17,17,17,17,17,30}, // d
-        {31,16,16,30,16,16,31}, // e
-        {14,17,16,23,17,17,14}, // g
-        {17,17,17,31,17,17,17}, // h
-        {4,4,4,4,4,4,4},        // i
-        {16,16,16,16,16,16,31},// l
-        {17,25,21,19,17,17,17},// n
-        {14,17,17,17,17,17,14},// o
-        {15,16,16,14,1,1,30},  // s
-        {17,17,17,17,17,17,14},// u
-        {14,17,19,21,25,17,14},// 0
-        {4,12,4,4,4,4,14},     // 1
-        {14,17,1,2,4,8,31},    // 2
-        {30,1,1,14,1,1,30},    // 3
-        {2,6,10,18,31,2,2},    // 4
-        {31,16,16,30,1,1,30},  // 5
-        {14,16,16,30,17,17,14},// 6
-        {31,1,2,4,8,8,8},      // 7
-        {14,17,17,14,17,17,14},// 8
-        {14,17,17,15,1,1,14},  // 9
-        {25,25,2,4,8,19,19},   // %
-        {0,0,0,0,0,0,0}        // space
-    };
-    int index = -1;
-    switch (c) {
-        case 'a': case 'A': index=0; break;
-        case 'd': case 'D': index=1; break;
-        case 'e': case 'E': index=2; break;
-        case 'g': case 'G': index=3; break;
-        case 'h': case 'H': index=4; break;
-        case 'i': case 'I': index=5; break;
-        case 'l': case 'L': index=6; break;
-        case 'n': case 'N': index=7; break;
-        case 'o': case 'O': index=8; break;
-        case 's': case 'S': index=9; break;
-        case 'u': case 'U': index=10; break;
-        case '0': index=11; break; case '1': index=12; break;
-        case '2': index=13; break; case '3': index=14; break;
-        case '4': index=15; break; case '5': index=16; break;
-        case '6': index=17; break; case '7': index=18; break;
-        case '8': index=19; break; case '9': index=20; break;
-        case '%': index=21; break; case ' ': index=22; break;
-        default: return 0;
-    }
-    return (index >= 0 && row >= 0 && row < 7) ? glyphs[index][row] : 0;
-}
-
-// Diagnostic-only status overlay. Keep it on the game's default draw framebuffer
-// using the established scissored-clear path: no private FBO, texture, or
-// glBlitFramebuffer state is introduced at the presentation boundary. The
-// bounded capture window makes this temporary diagnostic cost acceptable.
-static const int kDiagnosticOverlayWidth = 352;
-static const int kDiagnosticOverlayHeight = 36;
-static const int kDiagnosticOverlayScale = 3;
-static const int kDiagnosticOverlayCharAdvance = 18;
-static const int kDiagnosticOverlayPadding = 6;
-static GLuint g_diagnosticOverlayTexture = 0;
-static GLuint g_diagnosticOverlayFramebuffer = 0;
-static EGLContext g_diagnosticOverlayContext = EGL_NO_CONTEXT;
-static char g_diagnosticOverlayCachedMessage[40] = {};
-static unsigned char g_diagnosticOverlayPixels[
-    kDiagnosticOverlayWidth * kDiagnosticOverlayHeight * 4] = {};
-typedef void (GL_APIENTRYP PFN_DREZZ_DIAGNOSTIC_BLIT_FRAMEBUFFER)(
-    GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
-static PFN_DREZZ_DIAGNOSTIC_BLIT_FRAMEBUFFER g_diagnosticBlitFramebuffer = NULL;
-
-class DiagnosticInternalGLScope
-{
-    bool previousState;
-public:
-    DiagnosticInternalGLScope() : previousState(BeginRenderTraceInternalGL()) {}
-    ~DiagnosticInternalGLScope() { EndRenderTraceInternalGL(previousState); }
-    DiagnosticInternalGLScope(const DiagnosticInternalGLScope&) = delete;
-    DiagnosticInternalGLScope& operator=(const DiagnosticInternalGLScope&) = delete;
-};
-
-static bool EnsureDiagnosticOverlayTarget()
-{
-    DiagnosticInternalGLScope internalGl;
-    const EGLContext context = eglGetCurrentContext();
-    if (context == EGL_NO_CONTEXT) return false;
-    if (g_diagnosticOverlayContext != context) {
-        // GL object names belong to their creating context. Do not delete names
-        // from a previous context while another context is current.
-        g_diagnosticOverlayTexture = 0;
-        g_diagnosticOverlayFramebuffer = 0;
-        g_diagnosticOverlayCachedMessage[0] = '\0';
-        g_diagnosticOverlayContext = context;
-    }
-    if (g_diagnosticOverlayTexture && g_diagnosticOverlayFramebuffer)
-        return true;
-
-    if (!g_diagnosticBlitFramebuffer)
-        g_diagnosticBlitFramebuffer =
-            (PFN_DREZZ_DIAGNOSTIC_BLIT_FRAMEBUFFER)eglGetProcAddress("glBlitFramebuffer");
-    if (!g_diagnosticBlitFramebuffer) return false;
-
-    GLint oldReadFramebuffer = 0, oldDrawFramebuffer = 0, oldTexture = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldReadFramebuffer);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDrawFramebuffer);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
-
-    glGenTextures(1, &g_diagnosticOverlayTexture);
-    if (!g_diagnosticOverlayTexture) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldReadFramebuffer);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDrawFramebuffer);
-        glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
-        return false;
-    }
-    glBindTexture(GL_TEXTURE_2D, g_diagnosticOverlayTexture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-        kDiagnosticOverlayWidth, kDiagnosticOverlayHeight, 0,
-        GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-
-    glGenFramebuffers(1, &g_diagnosticOverlayFramebuffer);
-    if (g_diagnosticOverlayFramebuffer) {
-        glBindFramebuffer(GL_FRAMEBUFFER, g_diagnosticOverlayFramebuffer);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-            GL_TEXTURE_2D, g_diagnosticOverlayTexture, 0);
-    }
-    const GLenum framebufferStatus = g_diagnosticOverlayFramebuffer
-        ? glCheckFramebufferStatus(GL_FRAMEBUFFER) : 0;
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldReadFramebuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDrawFramebuffer);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
-
-    if (framebufferStatus != GL_FRAMEBUFFER_COMPLETE) {
-        if (g_diagnosticOverlayFramebuffer)
-            glDeleteFramebuffers(1, &g_diagnosticOverlayFramebuffer);
-        if (g_diagnosticOverlayTexture)
-            glDeleteTextures(1, &g_diagnosticOverlayTexture);
-        g_diagnosticOverlayFramebuffer = 0;
-        g_diagnosticOverlayTexture = 0;
-        return false;
-    }
-    return true;
-}
-
-static bool UpdateDiagnosticOverlayTexture(const char* message)
-{
-    DiagnosticInternalGLScope internalGl;
-    if (!message || !EnsureDiagnosticOverlayTarget()) return false;
-    if (strcmp(g_diagnosticOverlayCachedMessage, message) == 0) return true;
-
-    const size_t pixelCount =
-        (size_t)kDiagnosticOverlayWidth * (size_t)kDiagnosticOverlayHeight;
-    for (size_t i = 0; i < pixelCount; ++i) {
-        const size_t p = i * 4;
-        g_diagnosticOverlayPixels[p + 0] = 5;
-        g_diagnosticOverlayPixels[p + 1] = 5;
-        g_diagnosticOverlayPixels[p + 2] = 5;
-        g_diagnosticOverlayPixels[p + 3] = 255;
-    }
-
-    const size_t messageLength = strlen(message);
-    const int textWidth = (int)messageLength * kDiagnosticOverlayCharAdvance -
-        kDiagnosticOverlayScale;
-    if (textWidth + kDiagnosticOverlayPadding * 2 > kDiagnosticOverlayWidth)
-        return false;
-
-    for (size_t i = 0; i < messageLength; ++i) {
-        for (int row = 0; row < 7; ++row) {
-            const unsigned char bits = DiagnosticGlyphRow(message[i], row);
-            for (int col = 0; col < 5; ++col) {
-                if ((bits & (1u << (4 - col))) == 0) continue;
-                for (int dy = 0; dy < kDiagnosticOverlayScale; ++dy) {
-                    for (int dx = 0; dx < kDiagnosticOverlayScale; ++dx) {
-                        const int x = kDiagnosticOverlayPadding +
-                            (int)i * kDiagnosticOverlayCharAdvance +
-                            col * kDiagnosticOverlayScale + dx;
-                        const int yTop = kDiagnosticOverlayPadding +
-                            row * kDiagnosticOverlayScale + dy;
-                        const int y = kDiagnosticOverlayHeight - 1 - yTop;
-                        const size_t p =
-                            ((size_t)y * kDiagnosticOverlayWidth + (size_t)x) * 4;
-                        g_diagnosticOverlayPixels[p + 0] = 255;
-                        g_diagnosticOverlayPixels[p + 1] = 255;
-                        g_diagnosticOverlayPixels[p + 2] = 255;
-                        g_diagnosticOverlayPixels[p + 3] = 255;
-                    }
-                }
-            }
-        }
-    }
-
-    GLint oldTexture = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
-    glBindTexture(GL_TEXTURE_2D, g_diagnosticOverlayTexture);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
-        kDiagnosticOverlayWidth, kDiagnosticOverlayHeight,
-        GL_RGBA, GL_UNSIGNED_BYTE, g_diagnosticOverlayPixels);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
-    snprintf(g_diagnosticOverlayCachedMessage,
-        sizeof(g_diagnosticOverlayCachedMessage), "%s", message);
-    return true;
-}
-
-// The glyph bitmap is uploaded only when the displayed percentage/status
-// changes. Each frame then needs one framebuffer blit instead of hundreds of
-// scissored glClear calls, avoiding the loading-time cost of the old overlay.
-static void DrawDiagnosticStatusOverlay(EGLDisplay display, EGLSurface surface)
-{
-    if (!g_renderTraceInstalled && g_logSaveState != 2 && g_logSaveState != 3)
-        return;
-
-    EGLint width = 0, height = 0;
-    if (!eglQuerySurface(display, surface, EGL_WIDTH, &width) ||
-        !eglQuerySurface(display, surface, EGL_HEIGHT, &height) ||
-        width < kDiagnosticOverlayWidth + 12 ||
-        height < kDiagnosticOverlayHeight + 24) return;
-
-    char message[40] = {};
-    if (g_logSaveState == 2) {
-        snprintf(message, sizeof(message), "Log Selesai");
-    } else if (g_logSaveState == 3) {
-        snprintf(message, sizeof(message), "Log Gagal Disimpan");
-    } else {
-        unsigned int percent = (unsigned int)(
-            ((unsigned long long)g_presentedFrames * 100ULL) /
-            (unsigned long long)kRenderTraceCaptureFrames);
-        if (percent > 99) percent = 99;
-        snprintf(message, sizeof(message), "Loading Log %u%%", percent);
-    }
-
-    DiagnosticInternalGLScope internalGl;
-    if (!UpdateDiagnosticOverlayTexture(message)) return;
-
-    GLint oldReadFramebuffer = 0, oldDrawFramebuffer = 0, oldScissor[4] = {};
-    const GLboolean oldScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldReadFramebuffer);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDrawFramebuffer);
-    glGetIntegerv(GL_SCISSOR_BOX, oldScissor);
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_diagnosticOverlayFramebuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glDisable(GL_SCISSOR_TEST);
-    g_diagnosticBlitFramebuffer(
-        0, 0, kDiagnosticOverlayWidth, kDiagnosticOverlayHeight,
-        12, height - 12 - kDiagnosticOverlayHeight,
-        12 + kDiagnosticOverlayWidth, height - 12,
-        GL_COLOR_BUFFER_BIT, GL_NEAREST);
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldReadFramebuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDrawFramebuffer);
-    glScissor(oldScissor[0], oldScissor[1], oldScissor[2], oldScissor[3]);
-    if (oldScissorEnabled) glEnable(GL_SCISSOR_TEST);
-    else glDisable(GL_SCISSOR_TEST);
-}
 
 static void CapturePresentationBoundary(EGLDisplay display, EGLSurface surface)
 {
@@ -710,51 +491,28 @@ SDECL_HOOK(EGLBoolean, EglMakeCurrent,
     EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
 {
     const EGLContext previousContext = eglGetCurrentContext();
-    const EGLSurface previousDrawSurface = eglGetCurrentSurface(EGL_DRAW);
-    const EGLContext pendingContextBeforeMakeCurrent = g_pendingDestroyedContext;
-
-    // The previous context is still current here. If Android is pausing the app,
-    // unbinding the context, or switching contexts, restore the native scene FBO
-    // before EGL detaches it; doing this after eglMakeCurrent would be too late.
-    if (previousContext != EGL_NO_CONTEXT && previousContext != context)
-        SceneResolutionRedirectOnEglContextDetaching(previousContext);
-
+    const EGLSurface previousDraw = eglGetCurrentSurface(EGL_DRAW);
+    const EGLSurface previousRead = eglGetCurrentSurface(EGL_READ);
     EGLBoolean result = EglMakeCurrent(display, draw, read, context);
+    if (result == EGL_TRUE) {
+        AppendEglLifecycleEvent(previousContext, previousDraw, previousRead,
+            eglGetCurrentContext(), eglGetCurrentSurface(EGL_DRAW),
+            eglGetCurrentSurface(EGL_READ));
+    }
     // eglMakeCurrent may be called repeatedly during GTA startup and gameplay.
     // Avoid a syscall + thread-name lookup + disk-backed log write on every call.
     // Successful context changes are logged below; retain explicit failure logs.
     if (result != EGL_TRUE)
         logger->Error("[AML FSR] eglMakeCurrent failed: requestedContext=%p draw=%p read=%p eglError=0x%X",
             (void*)context, (void*)draw, (void*)read, (unsigned int)eglGetError());
-    if (result == EGL_TRUE && pendingContextBeforeMakeCurrent != EGL_NO_CONTEXT &&
-        context != pendingContextBeforeMakeCurrent)
+    if (result == EGL_TRUE && g_pendingDestroyedContext != EGL_NO_CONTEXT &&
+        context != g_pendingDestroyedContext)
     {
-        FSR_AbandonContext(pendingContextBeforeMakeCurrent);
-        AbandonRenderTraceContext(pendingContextBeforeMakeCurrent);
-        if (g_lastObservedContext == pendingContextBeforeMakeCurrent)
+        FSR_AbandonContext(g_pendingDestroyedContext);
+        AbandonRenderTraceContext(g_pendingDestroyedContext);
+        if (g_lastObservedContext == g_pendingDestroyedContext)
             g_lastObservedContext = EGL_NO_CONTEXT;
-        if (g_pendingDestroyedContext == pendingContextBeforeMakeCurrent)
-            g_pendingDestroyedContext = EGL_NO_CONTEXT;
-    }
-    if (result == EGL_TRUE && previousContext != EGL_NO_CONTEXT &&
-        previousContext != context &&
-        previousContext != pendingContextBeforeMakeCurrent)
-    {
-        // FSR_Initialize handles GL program recreation on the next frame in
-        // the new context. Drop only the old RenderWare redirect bookkeeping.
-        AbandonRenderTraceContext(previousContext);
-        char path[1200] = {};
-        if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
-            FILE* file = fopen(path, "a");
-            if (file) {
-                fprintf(file, "\n[EGL Context Switch]\n");
-                fprintf(file, "Previous context: %p\nNew context: %p\n",
-                    (void*)previousContext, (void*)context);
-                fprintf(file, "Previous scene redirect bookkeeping abandoned: YES\n");
-                fflush(file);
-                fclose(file);
-            }
-        }
+        g_pendingDestroyedContext = EGL_NO_CONTEXT;
     }
     if (result == EGL_TRUE && context != EGL_NO_CONTEXT && context != g_lastObservedContext)
     {
@@ -831,14 +589,6 @@ SDECL_HOOK(EGLBoolean, EglMakeCurrent,
             }
         }
     }
-    if (result == EGL_TRUE && context != EGL_NO_CONTEXT &&
-        context == g_lastObservedContext &&
-        (previousContext == context || previousContext == EGL_NO_CONTEXT) &&
-        previousDrawSurface != draw)
-    {
-        SceneResolutionRedirectOnEglSurfaceTransition(
-            context, previousDrawSurface, draw);
-    }
     return result;
 }
 
@@ -852,24 +602,9 @@ static bool AppendRenderTraceProgressDiagnostic()
     fprintf(file, "Successful eglSwapBuffers captured: %u\n", g_presentedFrames);
     fprintf(file, "Render trace hooks installed: %s\n", g_renderTraceInstalled ? "YES" : "NO");
     fprintf(file, "Final snapshot written: %s\n", g_traceSnapshotWritten ? "YES" : "NO");
-    fprintf(file, "\n[Successful Present Interval Timing]\n");
-    if (g_presentIntervalSamples) {
-        const double divisor = (double)g_presentIntervalSamples * 1000000.0;
-        fprintf(file, "Samples: %u\n", g_presentIntervalSamples);
-        fprintf(file, "Average interval: %.3f ms\n",
-            (double)g_presentIntervalTotalNs / divisor);
-        fprintf(file, "Minimum interval: %.3f ms\n",
-            (double)g_presentIntervalMinNs / 1000000.0);
-        fprintf(file, "Maximum interval: %.3f ms\n",
-            (double)g_presentIntervalMaxNs / 1000000.0);
-        fprintf(file, "Intervals over 33.3/50/100 ms: %u/%u/%u\n",
-            g_presentIntervalsOver33Ms, g_presentIntervalsOver50Ms,
-            g_presentIntervalsOver100Ms);
-    } else {
-        fprintf(file, "Samples: 0 (monotonic clock unavailable or fewer than two successful presents)\n");
-    }
-    fprintf(file, "Note: intervals are measured between successful eglSwapBuffers returns; they include game pacing and presentation waits, not GPU-only execution time.\n");
-
+    fprintf(file, "Capture target successful presents: %u\\n", kRenderTraceCaptureFrames);
+    fprintf(file, "Diagnostic checkpoints written: %u\\n", g_diagnosticCheckpointCount);
+    fprintf(file, "EGL lifecycle events written: %u\\n", g_eglLifecycleEventCount);
     bool flushOk = fflush(file) == 0;
     int closeResult = fclose(file);
     if (logger && (!flushOk || closeResult != 0))
@@ -930,23 +665,17 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     }
 
     if(captureBoundary)RenderTraceOnSwapBegin(display,surface);
+    // Disabled in the performance diagnostic build: the old status overlay
+    // issued hundreds of scissored clears per presented frame.
     SceneResolutionRedirectCapturePresentBoundary();
-    // Progress text is drawn only during the bounded capture. Once the log
-    // completes, show the completion/failure label on one successful present.
-    const bool completionOverlayPending =
-        !captureBoundary && !g_diagnosticCompletionOverlayPresented &&
-        (g_logSaveState == 2 || g_logSaveState == 3);
-    if (captureBoundary || completionOverlayPending)
-        DrawDiagnosticStatusOverlay(display, surface);
     EGLBoolean result = EglSwapBuffers(display, surface);
-    if (result == EGL_TRUE && completionOverlayPending)
-        g_diagnosticCompletionOverlayPresented = true;
     if (result == EGL_TRUE) SceneResolutionRedirectOnSuccessfulPresent();
-    if (result == EGL_TRUE && captureBoundary) RecordSuccessfulPresentInterval();
     if(captureBoundary)RenderTraceOnSwapEnd(result==EGL_TRUE);
     if (result == EGL_TRUE && captureBoundary)
     {
         ++g_presentedFrames;
+        if ((g_presentedFrames % 300u) == 0u)
+            AppendDiagnosticCheckpoint();
         // Capture a longer gameplay window so target-selection changes have time to appear.
         // The top-left overlay uses this same frame limit and therefore stays in sync.
         if (g_presentedFrames >= kRenderTraceCaptureFrames && !g_traceSnapshotWritten)

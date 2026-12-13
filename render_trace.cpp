@@ -280,8 +280,6 @@ static volatile unsigned int g_gameplayGateEligibleFrames = 0;
 static volatile unsigned int g_gameplayGateRejectedFrames = 0;
 static volatile unsigned int g_sceneRedirectPresentLimitSkips = 0;
 static volatile unsigned int g_sceneRedirectPresentResets = 0;
-static volatile unsigned int g_sceneEglSurfaceTransitions = 0;
-static volatile unsigned int g_sceneSurfaceTransitionAborts = 0;
 static volatile unsigned int g_sceneRedirectRearmGameplayGateSkips = 0;
 // Counts default-target rebinds kept inside the same redirected frame.
 static volatile unsigned int g_sceneRedirectBackbufferRebinds = 0;
@@ -862,8 +860,6 @@ void AbandonRenderTraceContext(EGLContext context)
 {
     if (context == EGL_NO_CONTEXT) return;
 
-    const bool abandonedSceneFrame = g_sceneFrame.context == context;
-
     // Context-owned GL names cannot be deleted safely after the EGL context
     // has been destroyed. Drop the names and force fresh allocation if EGL
     // later reuses the same pointer value for another context.
@@ -881,160 +877,12 @@ void AbandonRenderTraceContext(EGLContext context)
         g_sceneCandidateFbo = 0;
         g_sceneCandidateWidth = g_sceneCandidateHeight = 0;
     }
-    if (abandonedSceneFrame) {
+    if (g_sceneFrame.context == context) {
         g_sceneFrame.active = false;
         g_sceneRedirectActive = false;
         g_sceneRedirectTargetBound = false;
-        g_sceneRedirectConsumedForPresent = false;
         g_sceneInternalGl = false;
         memset(&g_sceneFrame, 0, sizeof(g_sceneFrame));
-        __atomic_store_n(&g_sceneLastCompletedDestinationFbo, -1, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_sceneLastCompletedPrivateFbo, 0, __ATOMIC_RELAXED);
-    }
-}
-
-bool BeginRenderTraceInternalGL()
-{
-    const bool previousState = g_sceneInternalGl;
-    g_sceneInternalGl = true;
-    return previousState;
-}
-
-void EndRenderTraceInternalGL(bool previousState)
-{
-    g_sceneInternalGl = previousState;
-}
-
-void SceneResolutionRedirectOnEglContextDetaching(EGLContext context)
-{
-    if (context == EGL_NO_CONTEXT || eglGetCurrentContext() != context)
-        return;
-
-    SceneRedirectFrame& frame = g_sceneFrame;
-    const bool activeFrame = frame.context == context && frame.active;
-    if (activeFrame) {
-        // eglMakeCurrent is about to detach this context. Do not run EASU/RCAS
-        // against an incomplete frame; restore the game's native target while
-        // the old context is still current so resume cannot inherit our private FBO.
-        const bool previousInternalState = BeginRenderTraceInternalGL();
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)frame.readFbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
-        glViewport(frame.viewport[0], frame.viewport[1],
-            frame.viewport[2], frame.viewport[3]);
-        glScissor(frame.scissor[0], frame.scissor[1],
-            frame.scissor[2], frame.scissor[3]);
-        if (frame.scissorEnabled) glEnable(GL_SCISSOR_TEST);
-        else glDisable(GL_SCISSOR_TEST);
-        EndRenderTraceInternalGL(previousInternalState);
-
-        frame.active = false;
-        g_sceneRedirectActive = false;
-        g_sceneRedirectTargetBound = false;
-        __sync_fetch_and_add(&g_sceneSurfaceTransitionAborts, 1u);
-    }
-
-    // An EGL detach ends the current presentation scope even when no redirected
-    // frame is active. A later resume must re-enter through a fresh game bind.
-    g_sceneRedirectConsumedForPresent = false;
-    __atomic_store_n(&g_sceneLastCompletedDestinationFbo, -1, __ATOMIC_RELAXED);
-
-    logger->Info("[AML FSR] EGL context detach: context=%p active-frame-restored=%s",
-        (void*)context, activeFrame ? "YES" : "NO");
-
-    char path[1200] = {};
-    if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
-        FILE* file = fopen(path, "a");
-        if (file) {
-            fprintf(file, "\n[EGL Context Detach]\n");
-            fprintf(file, "Context: %p\nActive redirected frame: %s\n",
-                (void*)context, activeFrame ? "YES" : "NO");
-            fprintf(file, "Native draw/read framebuffer and viewport restored before detach: %s\n",
-                activeFrame ? "YES" : "NOT NEEDED");
-            fflush(file);
-            fclose(file);
-        }
-    }
-}
-
-void SceneResolutionRedirectOnEglSurfaceTransition(
-    EGLContext context, EGLSurface previousSurface, EGLSurface newSurface)
-{
-    if (context == EGL_NO_CONTEXT || previousSurface == newSurface)
-        return;
-    if (eglGetCurrentContext() != context)
-        return;
-
-    __sync_fetch_and_add(&g_sceneEglSurfaceTransitions, 1u);
-
-    SceneRedirectFrame& frame = g_sceneFrame;
-    bool abortedRedirect = false;
-    if (frame.context == context && frame.active && frame.surface != newSurface) {
-        // A private low-resolution frame must never be carried across an EGL
-        // window-surface replacement. Drop the incomplete frame and restore
-        // the original draw/read targets before the next game frame begins.
-        g_sceneRedirectActive = false;
-        g_sceneRedirectTargetBound = false;
-        g_sceneInternalGl = true;
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)frame.readFbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
-
-        GLint restoreWidth = frame.viewport[2];
-        GLint restoreHeight = frame.viewport[3];
-        if (frame.drawFbo == 0 && newSurface != EGL_NO_SURFACE) {
-            EGLint surfaceWidth = 0, surfaceHeight = 0;
-            const EGLDisplay display = eglGetCurrentDisplay();
-            if (display != EGL_NO_DISPLAY &&
-                eglQuerySurface(display, newSurface, EGL_WIDTH, &surfaceWidth) &&
-                eglQuerySurface(display, newSurface, EGL_HEIGHT, &surfaceHeight) &&
-                surfaceWidth > 0 && surfaceHeight > 0) {
-                restoreWidth = surfaceWidth;
-                restoreHeight = surfaceHeight;
-            }
-        }
-        if (frame.drawFbo == 0 && restoreWidth > 0 && restoreHeight > 0)
-            glViewport(0, 0, restoreWidth, restoreHeight);
-        else
-            glViewport(frame.viewport[0], frame.viewport[1],
-                frame.viewport[2], frame.viewport[3]);
-
-        glScissor(frame.scissor[0], frame.scissor[1],
-            frame.scissor[2], frame.scissor[3]);
-        if (frame.scissorEnabled) glEnable(GL_SCISSOR_TEST);
-        else glDisable(GL_SCISSOR_TEST);
-        g_sceneInternalGl = false;
-
-        frame.active = false;
-        g_sceneRedirectConsumedForPresent = false;
-        __sync_fetch_and_add(&g_sceneSurfaceTransitionAborts, 1u);
-        abortedRedirect = true;
-    }
-
-    // The previous default framebuffer belongs to the old EGL surface. It is
-    // not a valid re-arm target for the new surface, even when dimensions match.
-    g_sceneRedirectConsumedForPresent = false;
-    if (frame.context == context && frame.surface != newSurface)
-        __atomic_store_n(&g_sceneLastCompletedDestinationFbo, -1, __ATOMIC_RELAXED);
-
-    logger->Info("[AML FSR] EGL draw-surface transition: context=%p previous=%p current=%p active-frame-aborted=%s",
-        (void*)context, (void*)previousSurface, (void*)newSurface,
-        abortedRedirect ? "YES" : "NO");
-
-    char path[1200] = {};
-    if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
-        FILE* file = fopen(path, "a");
-        if (file) {
-            fprintf(file, "\n[EGL Draw Surface Transition]\n");
-            fprintf(file, "Context: %p\nPrevious draw surface: %p\nNew draw surface: %p\n",
-                (void*)context, (void*)previousSurface, (void*)newSurface);
-            fprintf(file, "Active scene redirect aborted: %s\n",
-                abortedRedirect ? "YES" : "NO");
-            fprintf(file, "Total surface transitions: %u\n",
-                __atomic_load_n(&g_sceneEglSurfaceTransitions, __ATOMIC_RELAXED));
-            fprintf(file, "Aborted redirects on surface transition: %u\n",
-                __atomic_load_n(&g_sceneSurfaceTransitionAborts, __ATOMIC_RELAXED));
-            fflush(file);
-            fclose(file);
-        }
     }
 }
 
@@ -1193,7 +1041,7 @@ struct RenderEvent {
 };
 // Deep diagnostics retain a longer gameplay window and more draw context.
 // This is a bounded in-memory ring; no per-event disk writes are performed.
-static const unsigned int kRenderEventCapacity = 2048;
+static const unsigned int kRenderEventCapacity = 16384;
 static RenderEvent g_renderEvents[kRenderEventCapacity] = {};
 static unsigned int g_renderEventHead = 0, g_renderEventCount = 0;
 static unsigned long long g_renderEventTotal = 0;
@@ -1333,7 +1181,7 @@ static bool g_rqDrawNonIndexedHookAttempted = false, g_rqDrawNonIndexedHookInsta
 static volatile uintptr_t g_renderThreadLastSelectedTarget = 0;
 static uintptr_t g_rqTargetSelectCommandSymbolAddress = 0;
 struct RenderQueueCommandEvent { unsigned int ready, sequence, eventType, frameEpoch, threadId; unsigned long long timestampNs; uintptr_t target, callerOffset, context, surface; GLint beforeFbo, afterFbo; GLint beforeViewport[4], afterViewport[4]; char threadName[16]; };
-static const unsigned int kRenderQueueCommandEventCapacity=256;
+static const unsigned int kRenderQueueCommandEventCapacity=1024;
 static RenderQueueCommandEvent g_renderQueueCommandEvents[kRenderQueueCommandEventCapacity]={};
 static volatile unsigned int g_renderQueueCommandEventReserved=0;
 static void RecordRenderQueueCommandEvent(unsigned int type, uintptr_t target, uintptr_t caller,
@@ -1386,7 +1234,7 @@ static volatile uintptr_t g_graphicsThreadExitCaller = 0;
 static volatile unsigned int g_renderQueueProcessCommandEntryCalls = 0;
 static bool g_renderQueueProcessCommandHookAttempted = false;
 static bool g_renderQueueProcessCommandHookInstalled = false;
-static const unsigned int kRenderQueueDispatchCapacity = 512;
+static const unsigned int kRenderQueueDispatchCapacity = 2048;
 struct RenderQueueDispatchEvent {
     unsigned int ready, sequence, commandId, flags, frameEpoch, threadId;
     unsigned int payloadWords, payload[4], consumedBytes;
@@ -2225,7 +2073,6 @@ SDECL_HOOK(void, GlViewport, GLint x, GLint y, GLsizei width, GLsizei height)
 }
 SDECL_HOOK(void, GlActiveTexture, GLenum texture)
 {
-    if (g_sceneInternalGl) { GlActiveTexture(texture); return; }
     if (!g_captureRenderDiagnostics) { GlActiveTexture(texture); return; }
     GlActiveTexture(texture);
     g_activeTextureUnit=texture;
@@ -2234,7 +2081,6 @@ SDECL_HOOK(void, GlActiveTexture, GLenum texture)
 
 SDECL_HOOK(void, GlBindTexture, GLenum target, GLuint texture)
 {
-    if (g_sceneInternalGl) { GlBindTexture(target, texture); return; }
     if (!g_captureRenderDiagnostics) { GlBindTexture(target, texture); return; }
     GlBindTexture(target,texture);
     ++g_bindTextureCalls;
@@ -2256,7 +2102,6 @@ SDECL_HOOK(void, GlBindTexture, GLenum target, GLuint texture)
 
 SDECL_HOOK(void, GlDeleteTextures, GLsizei count, const GLuint* textures)
 {
-    if (g_sceneInternalGl) { GlDeleteTextures(count, textures); return; }
     if (!g_captureRenderDiagnostics) { GlDeleteTextures(count, textures); return; }
     GlDeleteTextures(count,textures);
     ++g_deleteTextureCalls;
@@ -2304,7 +2149,6 @@ SDECL_HOOK(void, GlScissor, GLint x, GLint y, GLsizei width, GLsizei height)
 
 SDECL_HOOK(void, GlUseProgram, GLuint program)
 {
-    if (g_sceneInternalGl) { GlUseProgram(program); return; }
     if (!g_captureRenderDiagnostics) { GlUseProgram(program); return; }
     GlUseProgram(program);
     g_currentProgram=program;
@@ -2910,7 +2754,6 @@ static void RecordFramebufferGeneration(GLuint id, uintptr_t caller)
 }
 SDECL_HOOK(void, GlGenFramebuffers, GLsizei count, GLuint* framebuffers)
 {
-    if (g_sceneInternalGl) { GlGenFramebuffers(count, framebuffers); return; }
     if (!g_captureRenderDiagnostics) { GlGenFramebuffers(count, framebuffers); return; }
     const uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     GlGenFramebuffers(count, framebuffers);
@@ -2921,7 +2764,6 @@ SDECL_HOOK(void, GlGenFramebuffers, GLsizei count, GLuint* framebuffers)
 
 SDECL_HOOK(void, GlDeleteFramebuffers, GLsizei count, const GLuint* framebuffers)
 {
-    if (g_sceneInternalGl) { GlDeleteFramebuffers(count, framebuffers); return; }
     // Lifecycle invalidation must remain active after diagnostic capture is
     // disabled; otherwise a stale FBO name can survive in the redirect snapshot.
     const bool captureDiagnostics = g_captureRenderDiagnostics;
@@ -3077,7 +2919,6 @@ static void SaveAttachment(GLuint fbo, GLenum attachment, GLuint object, GLenum 
 SDECL_HOOK(void, GlTexImage2D, GLenum target, GLint level, GLint internalformat,
     GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void* pixels)
 {
-    if (g_sceneInternalGl) { GlTexImage2D(target, level, internalformat, width, height, border, format, type, pixels); return; }
     if (!g_captureRenderDiagnostics) { GlTexImage2D(target, level, internalformat, width, height, border, format, type, pixels); return; }
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     RecordCaller((void*)caller);
@@ -3107,7 +2948,6 @@ SDECL_HOOK(void, GlTexImage2D, GLenum target, GLint level, GLint internalformat,
 SDECL_HOOK(void, GlTexStorage2D, GLenum target, GLsizei levels, GLenum internalformat,
     GLsizei width, GLsizei height)
 {
-    if (g_sceneInternalGl) { GlTexStorage2D(target, levels, internalformat, width, height); return; }
     if (!g_captureRenderDiagnostics) { GlTexStorage2D(target, levels, internalformat, width, height); return; }
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     RecordCaller((void*)caller);
@@ -3127,7 +2967,6 @@ SDECL_HOOK(void, GlTexStorage2D, GLenum target, GLsizei levels, GLenum internalf
 SDECL_HOOK(void, GlFramebufferTexture2D, GLenum target, GLenum attachment,
     GLenum textarget, GLuint texture, GLint level)
 {
-    if (g_sceneInternalGl) { GlFramebufferTexture2D(target, attachment, textarget, texture, level); return; }
     if (!g_captureRenderDiagnostics) { GlFramebufferTexture2D(target, attachment, textarget, texture, level); return; }
     RecordCaller(__builtin_return_address(0));
     GlFramebufferTexture2D(target, attachment, textarget, texture, level);
@@ -3139,7 +2978,6 @@ SDECL_HOOK(void, GlFramebufferTexture2D, GLenum target, GLenum attachment,
 SDECL_HOOK(void, GlRenderbufferStorage, GLenum target, GLenum internalformat,
     GLsizei width, GLsizei height)
 {
-    if (g_sceneInternalGl) { GlRenderbufferStorage(target, internalformat, width, height); return; }
     if (!g_captureRenderDiagnostics) { GlRenderbufferStorage(target, internalformat, width, height); return; }
     RecordCaller(__builtin_return_address(0));
     GlRenderbufferStorage(target, internalformat, width, height);
@@ -3152,7 +2990,6 @@ SDECL_HOOK(void, GlRenderbufferStorage, GLenum target, GLenum internalformat,
 SDECL_HOOK(void, GlFramebufferRenderbuffer, GLenum target, GLenum attachment,
     GLenum renderbuffertarget, GLuint renderbuffer)
 {
-    if (g_sceneInternalGl) { GlFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer); return; }
     if (!g_captureRenderDiagnostics) { GlFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer); return; }
     RecordCaller(__builtin_return_address(0));
     GlFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
@@ -3164,7 +3001,6 @@ SDECL_HOOK(void, GlFramebufferRenderbuffer, GLenum target, GLenum attachment,
 SDECL_HOOK(void, GlBlitFramebuffer, GLint sx0, GLint sy0, GLint sx1, GLint sy1,
     GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter)
 {
-    if (g_sceneInternalGl) { GlBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter); return; }
     if (!g_captureRenderDiagnostics) { GlBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter); return; }
     const uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     RecordCaller((void*)caller);
@@ -3975,7 +3811,7 @@ bool AppendRenderTraceDiagnostic()
         fprintf(f,"No successful-present framebuffer snapshot captured after FSR completion.\n");
     }
 
-    fprintf(f,"\n[Native Main Frame Boundaries - GTA SA 2.00]\n");
+    fprintf(f,"\\n[Native Main Frame Boundaries - GTA SA 2.00]\n");
     fprintf(f,"Idle symbol=%p hook=%s calls=%u\n",
         (void*)g_idleSymbolAddress, g_idleHookInstalled ? "INSTALLED" : "FAILED",
         __atomic_load_n(&g_idleCalls, __ATOMIC_RELAXED));
@@ -4246,7 +4082,7 @@ bool AppendRenderTraceDiagnostic()
         (void*)__atomic_load_n(&g_graphicsThreadExitSurface, __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_graphicsThreadExitCaller, __ATOMIC_RELAXED));
     fprintf(f,"Command counts by ID (ID/name/count):\n");    fprintf(f,"[Native RenderQueue Draw Command Hooks]\n");
-    fprintf(f,"rqDrawIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\n",
+    fprintf(f,"rqDrawIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\\n",
         (void*)g_rqDrawIndexedSymbolAddress, g_rqDrawIndexedHookAttempted ? "YES" : "NO",
         g_rqDrawIndexedHookInstalled ? "YES" : "NO",
         __atomic_load_n(&g_rqDrawIndexedCommandCalls, __ATOMIC_RELAXED),
@@ -4257,7 +4093,7 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_rqDrawIndexedPayload[2], __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawIndexedPayload[3], __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_rqDrawIndexedLastCaller, __ATOMIC_RELAXED));
-    fprintf(f,"rqDrawNonIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\n",
+    fprintf(f,"rqDrawNonIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\\n",
         (void*)g_rqDrawNonIndexedSymbolAddress, g_rqDrawNonIndexedHookAttempted ? "YES" : "NO",
         g_rqDrawNonIndexedHookInstalled ? "YES" : "NO",
         __atomic_load_n(&g_rqDrawNonIndexedCommandCalls, __ATOMIC_RELAXED),

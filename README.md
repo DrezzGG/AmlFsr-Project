@@ -39,6 +39,7 @@ Progress values below are **engineering estimates**, not test pass rates or clai
 - Quality presets: Ultra Quality (85%), Quality (75%), Balanced (67%), and Performance (50%).
 - RCAS sharpness configuration with automatic saving.
 - Runtime and diagnostic logging, including framebuffer and RenderWare target lifecycle tracing in the diagnostic development line.
+- Automatic 900-present diagnostic capture with passive EGL context/surface transition markers and periodic checkpoints; no on-screen GL overlay.
 - ARM32 build pipeline. ARM64 output is not currently part of the verified diagnostic artifact.
 
 ## Roadmap
@@ -114,6 +115,10 @@ Some files are present only on the active diagnostic development branch. Check t
 ## Build and test
 
 GitHub Actions builds the native plugin and publishes downloadable artifacts when the workflow succeeds. Use artifacts from the intended branch and run; do not install an artifact solely because its CI job passed.
+
+## Diagnostic capture behavior
+
+The diagnostic build captures 900 successful presents (typically about 15–30 seconds depending on frame pacing) without drawing a progress overlay over the game. It writes passive EGL context/surface transition markers and periodic checkpoints to `AmlFsr-Diagnostic.log`. The larger bounded event history is intended to retain a pause/resume reproduction during this capture window. A completed CI build is not proof of device stability; pause/resume and visible scene output must still be tested on hardware.
 
 Recommended device-test sequence:
 
