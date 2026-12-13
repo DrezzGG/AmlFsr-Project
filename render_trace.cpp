@@ -3218,12 +3218,12 @@ static void TryRearmSceneResolutionRedirectForNextFrame()
 void RenderTraceOnSwapBegin(EGLDisplay display,EGLSurface surface){(void)display;if(!g_captureRenderDiagnostics)return;g_frameDrawSampleBudget=24;RenderEvent& e=g_renderEvents[g_renderEventHead];memset(&e,0,sizeof(e));e.frameEpoch=g_renderFrameEpoch;GetCurrentThreadName(e.threadName);e.eglContext=(uintptr_t)eglGetCurrentContext();e.eglSurface=(uintptr_t)surface;e.threadId=(unsigned int)syscall(__NR_gettid);e.timestampNs=GetMonotonicTimestampNs();e.fbo=g_currentDrawFbo;e.program=g_currentProgram;memcpy(e.viewport,g_currentViewport,sizeof(e.viewport));e.eventType=5;g_renderEventHead=(g_renderEventHead+1)%kRenderEventCapacity;++g_renderEventTotal;if(g_renderEventCount<kRenderEventCapacity)++g_renderEventCount;else ++g_renderEventOverwritten;}
 void RenderTraceOnSwapEnd(bool success){if(success)__atomic_add_fetch(&g_renderFrameEpoch,1u,__ATOMIC_ACQ_REL);}
 
-void AppendRenderTraceDiagnostic()
+bool AppendRenderTraceDiagnostic()
 {
     char path[1200]={};
-    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_PATH_ERROR: RenderWare/GL trace"); return; }
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_PATH_ERROR: RenderWare/GL trace"); return false; }
     FILE* f=fopen(path,"a");
-    if (!f) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: render trace %s errno=%d", path, errno); return; }
+    if (!f) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: render trace %s errno=%d", path, errno); return false; }
     GLint drawFbo=0, readFbo=0, viewport[4]={};
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&drawFbo);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&readFbo);
@@ -3898,6 +3898,7 @@ void AppendRenderTraceDiagnostic()
     if (logger && (!flushOk || closeResult != 0))
         logger->Error("[AML FSR] DIAGNOSTIC_APPEND_WRITE_ERROR: render trace flush=%s close=%d errno=%d path=%s", flushOk ? "OK" : "FAILED", closeResult, errno, path);
     else if (logger) logger->Info("[AML FSR] DIAGNOSTIC_APPEND_OK: full GL/RenderWare trace saved to %s", path);
+    const bool writeOk = flushOk && closeResult == 0;
     g_texImageCalls=g_texStorageCalls=g_fboTextureAttachCalls=g_fboRenderbufferAttachCalls=0;
     g_renderbufferStorageCalls=g_blitCalls=0;
     g_textureMetadataQueries=g_textureMetadataRecovered=g_textureMetadataMisses=0;
@@ -3930,4 +3931,5 @@ void AppendRenderTraceDiagnostic()
     g_rqLastViewportW=g_rqLastViewportH=0;
     memset(g_currentViewport,0,sizeof(g_currentViewport));
     g_callsFromGTASA=g_callsFromOther=g_callsUnknown=0;
+    return writeOk;
 }
