@@ -580,14 +580,17 @@ SDECL_HOOK(EGLBoolean, EglMakeCurrent,
                     computeReady ? "SUCCESS" : "FAILED", computeReady ? "" : (computeError ? computeError : ""));
                 if (computeReady && !g_fsrSelfTestDone)
                 {
+                    // Do not run a synchronous GPU readback during game startup.
+                    // FSR_RunSelfTest dispatches compute work and then calls
+                    // glReadPixels, which can force the driver to wait for the GPU.
+                    // The real scene pipeline is validated by its normal GL checks.
+                    // Keep the explicit self-test function available for diagnostics,
+                    // but skip this startup stall on the gameplay path.
                     g_fsrSelfTestDone = true;
-                    g_fsrSelfTestPassed = FSR_RunSelfTest();
-                    computeError = FSR_GetLastError();
-                    snprintf(g_fsrSelfTestDetails, sizeof(g_fsrSelfTestDetails), "%s",
-                        computeError ? computeError : "no details");
-                    logger->Info("[AML FSR] Standalone EASU/RCAS GPU self-test: %s%s",
-                        g_fsrSelfTestPassed ? "PASSED" : "FAILED",
-                        g_fsrSelfTestPassed ? "" : (computeError ? computeError : ""));
+                    g_fsrSelfTestPassed = false;
+                    snprintf(g_fsrSelfTestDetails, sizeof(g_fsrSelfTestDetails),
+                        "SKIPPED: synchronous startup GPU readback disabled");
+                    logger->Info("[AML FSR] Standalone GPU self-test skipped at startup to avoid synchronous readback stall");
                 }
                 InstallGameGLTrace();
             }
