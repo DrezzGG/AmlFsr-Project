@@ -5,6 +5,7 @@
 #include "renderer_config.h"
 
 void InstallEGLCreateContextHook();
+void BeginDiagnosticSession();
 
 BEGIN_DEPLIST()
     ADD_DEPENDENCY_VER(net.rusjj.gtasa.utils, 1.6)
@@ -106,6 +107,7 @@ ON_MOD_LOAD()
     logger->SetTag("AML FSR");
     logger->Info("[AML FSR] Plugin loaded; FSR Setting tab is separate from GTA Display settings.");
     InitializeRendererConfig();
+    BeginDiagnosticSession();
     WriteRendererDiagnostic("MOD_LOAD", NULL, NULL, NULL, false, false);
     RegisterSettings();
     InstallEGLCreateContextHook();
