@@ -3233,7 +3233,7 @@ void AppendRenderTraceDiagnostic()
     fprintf(f,"FSR preset: %s (%d)\n", GetFSRPresetName(GetFSRPreset()), GetFSRPreset());
     fprintf(f,"FSR render scale target: %d%%\n", GetFSRScalePercent());
     fprintf(f,"FSR RCAS sharpness: %d%%\n", GetFSRSharpnessPercent());
-    fprintf(f,"Scene redirect: %s (verified GTA backbuffer callsite; gameplay complexity gate; native fallback)\n",
+    fprintf(f,"Scene redirect: %s (RenderWare target; present-boundary re-arm; native fallback)\n",
         kEnableSceneRedirectForDiagnosticBuild ? "ENABLED" : "DISABLED");
     fprintf(f,"[Gameplay Scene Complexity Gate]\n");
     fprintf(f,"Rule: previous presented frame must have >=12 GL_TRIANGLES draws with >=1200 vertices\n");
@@ -3411,6 +3411,10 @@ void AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectTotalDrawVertices, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectTotalClearCalls, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectMaxDrawCalls, __ATOMIC_RELAXED));
+    fprintf(f,"Present-boundary re-arm: attempts=%u success=%u rejected=%u\n",
+        __atomic_load_n(&g_sceneRedirectRearmAttempts, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectRearmSuccess, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectRearmRejected, __ATOMIC_RELAXED));
     fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
         __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
