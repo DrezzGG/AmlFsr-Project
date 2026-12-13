@@ -214,75 +214,194 @@ static unsigned char DiagnosticGlyphRow(char c, int row)
     return (index >= 0 && row >= 0 && row < 7) ? glyphs[index][row] : 0;
 }
 
-static void DrawDiagnosticStatusOverlay(EGLDisplay display, EGLSurface surface)
+static const int kDiagnosticOverlayWidth = 352;
+static const int kDiagnosticOverlayHeight = 36;
+static const int kDiagnosticOverlayScale = 3;
+static const int kDiagnosticOverlayCharAdvance = 18;
+static const int kDiagnosticOverlayPadding = 6;
+static GLuint g_diagnosticOverlayTexture = 0;
+static GLuint g_diagnosticOverlayFramebuffer = 0;
+static EGLContext g_diagnosticOverlayContext = EGL_NO_CONTEXT;
+static char g_diagnosticOverlayCachedMessage[40] = {};
+static unsigned char g_diagnosticOverlayPixels[
+    kDiagnosticOverlayWidth * kDiagnosticOverlayHeight * 4] = {};
+typedef void (GL_APIENTRYP PFN_DREZZ_DIAGNOSTIC_BLIT_FRAMEBUFFER)(
+    GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+static PFN_DREZZ_DIAGNOSTIC_BLIT_FRAMEBUFFER g_diagnosticBlitFramebuffer = NULL;
+
+static bool EnsureDiagnosticOverlayTarget()
 {
-    if (!g_renderTraceInstalled) return;
+    const EGLContext context = eglGetCurrentContext();
+    if (context == EGL_NO_CONTEXT) return false;
+    if (g_diagnosticOverlayContext != context) {
+        // GL object names belong to their creating context. Do not delete names
+        // from a previous context while another context is current.
+        g_diagnosticOverlayTexture = 0;
+        g_diagnosticOverlayFramebuffer = 0;
+        g_diagnosticOverlayCachedMessage[0] = '\0';
+        g_diagnosticOverlayContext = context;
+    }
+    if (g_diagnosticOverlayTexture && g_diagnosticOverlayFramebuffer)
+        return true;
 
-    EGLint width = 0, height = 0;
-    if (!eglQuerySurface(display, surface, EGL_WIDTH, &width) ||
-        !eglQuerySurface(display, surface, EGL_HEIGHT, &height) ||
-        width <= 0 || height <= 0) return;
+    if (!g_diagnosticBlitFramebuffer)
+        g_diagnosticBlitFramebuffer =
+            (PFN_DREZZ_DIAGNOSTIC_BLIT_FRAMEBUFFER)eglGetProcAddress("glBlitFramebuffer");
+    if (!g_diagnosticBlitFramebuffer) return false;
 
-    char message[40] = {};
-    if (g_logSaveState == 2) snprintf(message, sizeof(message), "Log Sudah Selesai");
-    else if (g_logSaveState == 3) snprintf(message, sizeof(message), "Log Gagal Disimpan");
-    else if (g_logSaveState == 1) {
-        // Synchronous save: 0% remains until all sections close and the final marker verifies.
-        snprintf(message, sizeof(message), "Loading Log 000%%");
-    } else {
-        snprintf(message, sizeof(message), "Collecting Data");
+    GLint oldReadFramebuffer = 0, oldDrawFramebuffer = 0, oldTexture = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldReadFramebuffer);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDrawFramebuffer);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
+
+    glGenTextures(1, &g_diagnosticOverlayTexture);
+    if (!g_diagnosticOverlayTexture) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldReadFramebuffer);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDrawFramebuffer);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
+        return false;
+    }
+    glBindTexture(GL_TEXTURE_2D, g_diagnosticOverlayTexture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+        kDiagnosticOverlayWidth, kDiagnosticOverlayHeight, 0,
+        GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+
+    glGenFramebuffers(1, &g_diagnosticOverlayFramebuffer);
+    if (g_diagnosticOverlayFramebuffer) {
+        glBindFramebuffer(GL_FRAMEBUFFER, g_diagnosticOverlayFramebuffer);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D, g_diagnosticOverlayTexture, 0);
+    }
+    const GLenum framebufferStatus = g_diagnosticOverlayFramebuffer
+        ? glCheckFramebufferStatus(GL_FRAMEBUFFER) : 0;
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldReadFramebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDrawFramebuffer);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
+
+    if (framebufferStatus != GL_FRAMEBUFFER_COMPLETE) {
+        if (g_diagnosticOverlayFramebuffer)
+            glDeleteFramebuffers(1, &g_diagnosticOverlayFramebuffer);
+        if (g_diagnosticOverlayTexture)
+            glDeleteTextures(1, &g_diagnosticOverlayTexture);
+        g_diagnosticOverlayFramebuffer = 0;
+        g_diagnosticOverlayTexture = 0;
+        return false;
+    }
+    return true;
+}
+
+static bool UpdateDiagnosticOverlayTexture(const char* message)
+{
+    if (!message || !EnsureDiagnosticOverlayTarget()) return false;
+    if (strcmp(g_diagnosticOverlayCachedMessage, message) == 0) return true;
+
+    const size_t pixelCount =
+        (size_t)kDiagnosticOverlayWidth * (size_t)kDiagnosticOverlayHeight;
+    for (size_t i = 0; i < pixelCount; ++i) {
+        const size_t p = i * 4;
+        g_diagnosticOverlayPixels[p + 0] = 5;
+        g_diagnosticOverlayPixels[p + 1] = 5;
+        g_diagnosticOverlayPixels[p + 2] = 5;
+        g_diagnosticOverlayPixels[p + 3] = 255;
     }
 
-    const int scale = 3;
-    const int charAdvance = 6 * scale;
-    const int textWidth = (int)strlen(message) * charAdvance - scale;
-    const int textHeight = 7 * scale;
-    const int pad = 6;
-    const int left = 12;
-    const int top = 12;
-    const int boxWidth = textWidth + pad * 2;
-    const int boxHeight = textHeight + pad * 2;
-    if (left + boxWidth >= width || top + boxHeight >= height) return;
+    const size_t messageLength = strlen(message);
+    const int textWidth = (int)messageLength * kDiagnosticOverlayCharAdvance -
+        kDiagnosticOverlayScale;
+    if (textWidth + kDiagnosticOverlayPadding * 2 > kDiagnosticOverlayWidth)
+        return false;
 
-    GLint oldFbo = 0, oldScissor[4] = {};
-    GLboolean oldColorMask[4] = {};
-    GLfloat oldClearColor[4] = {};
-    const GLboolean oldScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldFbo);
-    glGetIntegerv(GL_SCISSOR_BOX, oldScissor);
-    glGetFloatv(GL_COLOR_CLEAR_VALUE, oldClearColor);
-    glGetBooleanv(GL_COLOR_WRITEMASK, oldColorMask);
-
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glEnable(GL_SCISSOR_TEST);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-
-    // Dark backing plate.
-    glScissor(left, height - top - boxHeight, boxWidth, boxHeight);
-    glClearColor(0.02f, 0.02f, 0.02f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
-    // White 5x7 bitmap glyphs.
-    glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
-    for (size_t i = 0; message[i]; ++i) {
+    for (size_t i = 0; i < messageLength; ++i) {
         for (int row = 0; row < 7; ++row) {
             const unsigned char bits = DiagnosticGlyphRow(message[i], row);
             for (int col = 0; col < 5; ++col) {
                 if ((bits & (1u << (4 - col))) == 0) continue;
-                const int x = left + pad + (int)i * charAdvance + col * scale;
-                const int yTop = top + pad + row * scale;
-                glScissor(x, height - yTop - scale, scale, scale);
-                glClear(GL_COLOR_BUFFER_BIT);
+                for (int dy = 0; dy < kDiagnosticOverlayScale; ++dy) {
+                    for (int dx = 0; dx < kDiagnosticOverlayScale; ++dx) {
+                        const int x = kDiagnosticOverlayPadding +
+                            (int)i * kDiagnosticOverlayCharAdvance +
+                            col * kDiagnosticOverlayScale + dx;
+                        const int yTop = kDiagnosticOverlayPadding +
+                            row * kDiagnosticOverlayScale + dy;
+                        const int y = kDiagnosticOverlayHeight - 1 - yTop;
+                        const size_t p =
+                            ((size_t)y * kDiagnosticOverlayWidth + (size_t)x) * 4;
+                        g_diagnosticOverlayPixels[p + 0] = 255;
+                        g_diagnosticOverlayPixels[p + 1] = 255;
+                        g_diagnosticOverlayPixels[p + 2] = 255;
+                        g_diagnosticOverlayPixels[p + 3] = 255;
+                    }
+                }
             }
         }
     }
 
-    glColorMask(oldColorMask[0], oldColorMask[1],
-                oldColorMask[2], oldColorMask[3]);
-    glClearColor(oldClearColor[0], oldClearColor[1], oldClearColor[2], oldClearColor[3]);
+    GLint oldTexture = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
+    glBindTexture(GL_TEXTURE_2D, g_diagnosticOverlayTexture);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+        kDiagnosticOverlayWidth, kDiagnosticOverlayHeight,
+        GL_RGBA, GL_UNSIGNED_BYTE, g_diagnosticOverlayPixels);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
+    snprintf(g_diagnosticOverlayCachedMessage,
+        sizeof(g_diagnosticOverlayCachedMessage), "%s", message);
+    return true;
+}
+
+// The glyph bitmap is uploaded only when the displayed percentage/status
+// changes. Each frame then needs one framebuffer blit instead of hundreds of
+// scissored glClear calls, avoiding the loading-time cost of the old overlay.
+static void DrawDiagnosticStatusOverlay(EGLDisplay display, EGLSurface surface)
+{
+    if (!g_renderTraceInstalled && g_logSaveState != 2 && g_logSaveState != 3)
+        return;
+
+    EGLint width = 0, height = 0;
+    if (!eglQuerySurface(display, surface, EGL_WIDTH, &width) ||
+        !eglQuerySurface(display, surface, EGL_HEIGHT, &height) ||
+        width < kDiagnosticOverlayWidth + 12 ||
+        height < kDiagnosticOverlayHeight + 24) return;
+
+    char message[40] = {};
+    if (g_logSaveState == 2) {
+        snprintf(message, sizeof(message), "Log Selesai");
+    } else if (g_logSaveState == 3) {
+        snprintf(message, sizeof(message), "Log Gagal Disimpan");
+    } else {
+        unsigned int percent = (unsigned int)(
+            ((unsigned long long)g_presentedFrames * 100ULL) /
+            (unsigned long long)kRenderTraceCaptureFrames);
+        if (percent > 99) percent = 99;
+        snprintf(message, sizeof(message), "Loading Log %u%%", percent);
+    }
+
+    if (!UpdateDiagnosticOverlayTexture(message)) return;
+
+    GLint oldReadFramebuffer = 0, oldDrawFramebuffer = 0, oldScissor[4] = {};
+    const GLboolean oldScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldReadFramebuffer);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDrawFramebuffer);
+    glGetIntegerv(GL_SCISSOR_BOX, oldScissor);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_diagnosticOverlayFramebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    g_diagnosticBlitFramebuffer(
+        0, 0, kDiagnosticOverlayWidth, kDiagnosticOverlayHeight,
+        12, height - 12 - kDiagnosticOverlayHeight,
+        12 + kDiagnosticOverlayWidth, height - 12,
+        GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldReadFramebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDrawFramebuffer);
     glScissor(oldScissor[0], oldScissor[1], oldScissor[2], oldScissor[3]);
-    if (!oldScissorEnabled) glDisable(GL_SCISSOR_TEST);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldFbo);
+    if (oldScissorEnabled) glEnable(GL_SCISSOR_TEST);
+    else glDisable(GL_SCISSOR_TEST);
 }
 
 static void CapturePresentationBoundary(EGLDisplay display, EGLSurface surface)
@@ -674,23 +793,23 @@ static bool AppendRenderTraceProgressDiagnostic()
     fprintf(file, "Successful eglSwapBuffers captured: %u\n", g_presentedFrames);
     fprintf(file, "Render trace hooks installed: %s\n", g_renderTraceInstalled ? "YES" : "NO");
     fprintf(file, "Final snapshot written: %s\n", g_traceSnapshotWritten ? "YES" : "NO");
-    fprintf(file, "\\n[Successful Present Interval Timing]\\n");
+    fprintf(file, "\n[Successful Present Interval Timing]\n");
     if (g_presentIntervalSamples) {
         const double divisor = (double)g_presentIntervalSamples * 1000000.0;
-        fprintf(file, "Samples: %u\\n", g_presentIntervalSamples);
-        fprintf(file, "Average interval: %.3f ms\\n",
+        fprintf(file, "Samples: %u\n", g_presentIntervalSamples);
+        fprintf(file, "Average interval: %.3f ms\n",
             (double)g_presentIntervalTotalNs / divisor);
-        fprintf(file, "Minimum interval: %.3f ms\\n",
+        fprintf(file, "Minimum interval: %.3f ms\n",
             (double)g_presentIntervalMinNs / 1000000.0);
-        fprintf(file, "Maximum interval: %.3f ms\\n",
+        fprintf(file, "Maximum interval: %.3f ms\n",
             (double)g_presentIntervalMaxNs / 1000000.0);
-        fprintf(file, "Intervals over 33.3/50/100 ms: %u/%u/%u\\n",
+        fprintf(file, "Intervals over 33.3/50/100 ms: %u/%u/%u\n",
             g_presentIntervalsOver33Ms, g_presentIntervalsOver50Ms,
             g_presentIntervalsOver100Ms);
     } else {
-        fprintf(file, "Samples: 0 (monotonic clock unavailable or fewer than two successful presents)\\n");
+        fprintf(file, "Samples: 0 (monotonic clock unavailable or fewer than two successful presents)\n");
     }
-    fprintf(file, "Note: intervals are measured between successful eglSwapBuffers returns; they include game pacing and presentation waits, not GPU-only execution time.\\n");
+    fprintf(file, "Note: intervals are measured between successful eglSwapBuffers returns; they include game pacing and presentation waits, not GPU-only execution time.\n");
 
     bool flushOk = fflush(file) == 0;
     int closeResult = fclose(file);
@@ -752,9 +871,11 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     }
 
     if(captureBoundary)RenderTraceOnSwapBegin(display,surface);
-    // Disabled in the performance diagnostic build: the old status overlay
-    // issued hundreds of scissored clears per presented frame.
     SceneResolutionRedirectCapturePresentBoundary();
+    // Cached bitmap texture + one blit keeps the status visible without
+    // restoring the old per-pixel overlay cost.
+    if (captureBoundary || g_logSaveState == 2 || g_logSaveState == 3)
+        DrawDiagnosticStatusOverlay(display, surface);
     EGLBoolean result = EglSwapBuffers(display, surface);
     if (result == EGL_TRUE) SceneResolutionRedirectOnSuccessfulPresent();
     if (result == EGL_TRUE && captureBoundary) RecordSuccessfulPresentInterval();
