@@ -344,6 +344,14 @@ static volatile unsigned int g_sceneRedirectDrawCalls = 0;
 static volatile unsigned int g_sceneRedirectTargetUnboundDrawCalls = 0;
 static volatile unsigned int g_sceneRedirectClearCalls = 0;
 static volatile unsigned long long g_sceneRedirectDrawVertices = 0;
+// Aggregate capture statistics across every redirect in the diagnostic session.
+// The previous report only showed the final redirected frame, which could be
+// zero even when earlier frames contained valid scene draws.
+static volatile unsigned long long g_sceneRedirectTotalDrawCalls = 0;
+static volatile unsigned long long g_sceneRedirectTotalDrawVertices = 0;
+static volatile unsigned long long g_sceneRedirectTotalClearCalls = 0;
+static volatile unsigned int g_sceneRedirectMaxDrawCalls = 0;
+static volatile unsigned int g_sceneRedirectFramesWithDraws = 0;
 static volatile unsigned int g_sceneRedirectLastDrawCalls = 0;
 static volatile unsigned int g_sceneRedirectLastTargetUnboundDrawCalls = 0;
 static volatile unsigned int g_sceneRedirectLastClearCalls = 0;
@@ -635,6 +643,17 @@ static void EndSceneResolutionRedirect()
         __atomic_load_n(&g_sceneRedirectClearCalls, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     __atomic_store_n(&g_sceneRedirectLastDrawVertices,
         __atomic_load_n(&g_sceneRedirectDrawVertices, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    const unsigned int frameDraws = __atomic_load_n(&g_sceneRedirectDrawCalls, __ATOMIC_RELAXED);
+    const unsigned long long frameVertices = __atomic_load_n(&g_sceneRedirectDrawVertices, __ATOMIC_RELAXED);
+    const unsigned int frameClears = __atomic_load_n(&g_sceneRedirectClearCalls, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_sceneRedirectTotalDrawCalls, (unsigned long long)frameDraws, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_sceneRedirectTotalDrawVertices, frameVertices, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_sceneRedirectTotalClearCalls, (unsigned long long)frameClears, __ATOMIC_RELAXED);
+    if (frameDraws > 0) __atomic_fetch_add(&g_sceneRedirectFramesWithDraws, 1u, __ATOMIC_RELAXED);
+    unsigned int previousMax = __atomic_load_n(&g_sceneRedirectMaxDrawCalls, __ATOMIC_RELAXED);
+    while (frameDraws > previousMax &&
+        !__atomic_compare_exchange_n(&g_sceneRedirectMaxDrawCalls, &previousMax, frameDraws,
+            false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     // Disable game-call remapping before FSR touches the presentation FBO.
     g_sceneRedirectActive = false;
     g_sceneRedirectTargetBound = false;
@@ -3337,6 +3356,12 @@ void AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectLastDrawVertices, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLastClearCalls, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLastTargetUnboundDrawCalls, __ATOMIC_RELAXED));
+    fprintf(f,"Aggregate redirected scene contents: frames-with-draws=%u total-draws=%llu total-vertices=%llu total-clears=%llu max-draws-per-frame=%u\n",
+        __atomic_load_n(&g_sceneRedirectFramesWithDraws, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectTotalDrawCalls, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectTotalDrawVertices, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectTotalClearCalls, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectMaxDrawCalls, __ATOMIC_RELAXED));
     fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
         __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
