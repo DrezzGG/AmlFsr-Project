@@ -2820,7 +2820,6 @@ SDECL_HOOK(void, GlDeleteFramebuffers, GLsizei count, const GLuint* framebuffers
     GlDeleteFramebuffers(count, framebuffers);
     if (!framebuffers || count <= 0) return;
 
-    const EGLContext deletingContext = (EGLContext)context;
     for (GLsizei n = 0; n < count; ++n) {
         const GLuint id = framebuffers[n];
         if (!id) continue;
