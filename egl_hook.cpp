@@ -328,6 +328,7 @@ static void InstallGameGLTrace()
     InstallRenderTraceHooks(glHandle);
     void* gameHandle = aml->GetLibHandle("libGTASA.so");
     InstallRenderWareTraceHooks(gameHandle);
+    SetRenderTraceStatus(1);
     g_renderTraceInstalled = true;
     logger->Info("[AML FSR] Passive GL texture/FBO trace hooks installed");
 }
@@ -546,6 +547,7 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
             AppendPresentationBoundaryDiagnostic();
             DisableRenderTraceCapture();
             g_traceSnapshotWritten = true;
+            SetRenderTraceStatus(2);
             logger->Info("[AML FSR] Gameplay-window render trace and pre-swap boundary snapshot written after %u successful presents",
                 g_presentedFrames);
         }
