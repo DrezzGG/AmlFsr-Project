@@ -205,6 +205,8 @@ struct SceneRedirectFrame {
     EGLSurface surface;
     int width, height, lowWidth, lowHeight;
     GLint drawFbo, readFbo;
+    GLint capturedDrawFbo;
+    bool destinationRetargeted;
     GLint viewport[4], scissor[4];
     GLboolean scissorEnabled;
 };
@@ -607,6 +609,8 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     frame.lowWidth = lowWidth;
     frame.lowHeight = lowHeight;
     frame.drawFbo = drawFbo;
+    frame.capturedDrawFbo = drawFbo;
+    frame.destinationRetargeted = false;
     frame.readFbo = readFbo;
     memcpy(frame.viewport, viewport, sizeof(viewport));
     glGetIntegerv(GL_SCISSOR_BOX, frame.scissor);
@@ -658,8 +662,10 @@ static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame,
     fprintf(file, "\n[FSR Scene Processing Failure]\n");
     fprintf(file, "EGL context=%p surface=%p current-context=%p\n",
         (void*)frame.context, (void*)frame.surface, (void*)eglGetCurrentContext());
-    fprintf(file, "Destination FBO=%d private FBO=%u source texture=%u\n",
-        frame.drawFbo, g_sceneTargetFbo, g_sceneTargetTexture);
+    fprintf(file, "Destination FBO=%d captured FBO=%d retargeted=%s private FBO=%u source texture=%u\n",
+        frame.drawFbo, frame.capturedDrawFbo,
+        frame.destinationRetargeted ? "YES" : "NO",
+        g_sceneTargetFbo, g_sceneTargetTexture);
     fprintf(file, "Input=%dx%d output=%dx%d\n",
         frame.lowWidth, frame.lowHeight, frame.width, frame.height);
     fprintf(file, "Private-target draws=%u vertices=%llu clears=%u\n",
@@ -674,6 +680,8 @@ static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame,
     fflush(file);
     fclose(file);
 }
+
+static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame);
 
 static void EndSceneResolutionRedirect()
 {
@@ -706,6 +714,7 @@ static void EndSceneResolutionRedirect()
     g_sceneRedirectActive = false;
     g_sceneRedirectTargetBound = false;
     g_sceneInternalGl = true;
+    frame.drawFbo = (GLint)ResolveSceneDestinationFramebuffer(frame);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_sceneTargetFbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
     glDisable(GL_SCISSOR_TEST);
@@ -3328,6 +3337,66 @@ static RenderTargetInfo* FindRecordedRenderTarget(uintptr_t object)
     return NULL;
 }
 
+static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame)
+{
+    const GLuint original = (GLuint)frame.drawFbo;
+    if (original == 0 || glIsFramebuffer(original) == GL_TRUE)
+        return original;
+
+    // A RenderWare target can be destroyed at the tail of a frame while its
+    // captured GL name is still stored in the redirect frame. Only substitute
+    // the currently selected target when every identity and size check agrees.
+    const EGLContext context = eglGetCurrentContext();
+    const EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+    if (context == EGL_NO_CONTEXT || context != frame.context ||
+        surface == EGL_NO_SURFACE || surface != frame.surface ||
+        !g_renderThreadTargetKnown)
+        return original;
+
+    const uintptr_t selectedTarget = GetRenderTargetForCurrentGlThread();
+    const uintptr_t nativeBackTarget = ReadAltBackTargetGlobal();
+    if (!selectedTarget || selectedTarget != nativeBackTarget ||
+        selectedTarget != g_sceneCandidateRwTarget ||
+        g_sceneCandidateContext != frame.context ||
+        !g_sceneCandidateFbo || g_sceneCandidateFbo == original)
+        return original;
+
+    RenderTargetInfo* targetInfo = FindRecordedRenderTarget(selectedTarget);
+    if (!targetInfo || targetInfo->width != (unsigned int)frame.width ||
+        targetInfo->height != (unsigned int)frame.height)
+        return original;
+
+    const GLuint candidate = g_sceneCandidateFbo;
+    if (glIsFramebuffer(candidate) != GL_TRUE)
+        return original;
+
+    GLint previousDrawFbo = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFbo);
+    const bool wasInternal = g_sceneInternalGl;
+    g_sceneInternalGl = true;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, candidate);
+    const GLenum candidateStatus = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    const GLenum probeError = glGetError();
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previousDrawFbo);
+    const GLenum restoreError = glGetError();
+    g_sceneInternalGl = wasInternal;
+
+    if (candidateStatus != GL_FRAMEBUFFER_COMPLETE ||
+        probeError != GL_NO_ERROR || restoreError != GL_NO_ERROR) {
+        logger->Error("[AML FSR] Retired destination FBO=%u; replacement candidate FBO=%u rejected (status=0x%X probe=0x%X restore=0x%X)",
+            original, candidate, (unsigned int)candidateStatus,
+            (unsigned int)probeError, (unsigned int)restoreError);
+        while (glGetError() != GL_NO_ERROR) {}
+        return original;
+    }
+
+    frame.destinationRetargeted = true;
+    logger->Info("[AML FSR] Retired scene destination FBO=%u safely retargeted to active RenderWare FBO=%u (target=%p size=%dx%d context=%p)",
+        original, candidate, (void*)selectedTarget, frame.width, frame.height,
+        (void*)context);
+    return candidate;
+}
+
 static void TryRearmSceneResolutionRedirectForNextFrame()
 {
     if (!kEnableSceneRedirectForDiagnosticBuild ||
@@ -3974,12 +4043,23 @@ bool AppendRenderTraceDiagnostic()
     const unsigned int deleteCount = __atomic_load_n(&g_framebufferDeleteEventCount, __ATOMIC_RELAXED);
     const unsigned int deleteHead = __atomic_load_n(&g_framebufferDeleteEventHead, __ATOMIC_RELAXED);
     const unsigned int deleteRetained = deleteCount < 64u ? deleteCount : 64u;
-    fprintf(f,"Recent framebuffer deletions (retained=%u total=%u):\\n", deleteRetained, deleteCount);
+    fprintf(f,"Recent framebuffer deletions (retained=%u total=%u):\n", deleteRetained, deleteCount);
     for (unsigned int n = 0; n < deleteRetained; ++n) {
         const unsigned int slot = (deleteHead + 64u - deleteRetained + n) % 64u;
         const FramebufferDeleteEvent& event = g_framebufferDeleteEvents[slot];
-        fprintf(f,"  FBO=%u caller=%p EGL=%p tid=%u mono_ns=%llu\\n",
-            event.id, (void*)event.caller, (void*)event.context,
+        Dl_info callerInfo = {};
+        const char* callerModule = "unknown";
+        uintptr_t callerOffset = 0;
+        if (event.caller && dladdr((void*)event.caller, &callerInfo) != 0 &&
+            callerInfo.dli_fname) {
+            const char* baseName = strrchr(callerInfo.dli_fname, '/');
+            callerModule = baseName ? baseName + 1 : callerInfo.dli_fname;
+            if (callerInfo.dli_fbase)
+                callerOffset = event.caller - (uintptr_t)callerInfo.dli_fbase;
+        }
+        fprintf(f,"  FBO=%u caller=%s+0x%lx raw=%p EGL=%p tid=%u mono_ns=%llu\n",
+            event.id, callerModule, (unsigned long)callerOffset,
+            (void*)event.caller, (void*)event.context,
             event.threadId, event.timestampNs);
     }
     fprintf(f,"glBindFramebuffer calls: %u\nglViewport calls: %u\nglActiveTexture calls: %u\nglBindTexture calls: %u\n",
