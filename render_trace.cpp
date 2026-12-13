@@ -387,25 +387,6 @@ static volatile unsigned int g_sceneRedirectLastClearCalls = 0;
 static volatile unsigned long long g_sceneRedirectLastDrawVertices = 0;
 static volatile unsigned int g_sceneRedirectReports = 0;
 
-struct SceneTemporalSample {
-    unsigned int completedFrame;
-    GLuint framebuffer;
-    int x, y, width, height;
-    unsigned long long hash;
-    GLenum framebufferStatus;
-    GLenum preexistingGlError;
-    GLenum readGlError;
-    unsigned int preexistingErrorCount;
-    bool valid;
-    bool changedFromPrevious;
-    bool changedFromFirst;
-};
-// Sparse diagnostic-only readback: 64x32 pixels at FSR completions 1, 30 and 60.
-// This does not alter the render path; it samples the upscaled destination FBO.
-static const unsigned int kSceneTemporalSampleLimit = 3;
-static SceneTemporalSample g_sceneTemporalSamples[kSceneTemporalSampleLimit] = {};
-static unsigned int g_sceneTemporalSampleAttempts = 0;
-static unsigned int g_sceneTemporalSampleSuccesses = 0;
 // Last successful scene upscale target, correlated with the FBO still bound
 // at the next successful EGL present. Telemetry only; never changes routing.
 static volatile GLint g_sceneLastCompletedDestinationFbo = -1;
@@ -725,87 +706,6 @@ static void AppendSceneFsrFailureDiagnostic(const SceneRedirectFrame& frame,
 
 static GLuint ResolveSceneDestinationFramebuffer(SceneRedirectFrame& frame);
 
-static void CaptureSceneOutputTemporalSignature(GLuint framebuffer,
-    int width, int height, unsigned int completedFrame)
-{
-    if (completedFrame != 1 && completedFrame != 30 && completedFrame != 60)
-        return;
-    if (g_sceneTemporalSampleAttempts >= kSceneTemporalSampleLimit)
-        return;
-
-    SceneTemporalSample& sample =
-        g_sceneTemporalSamples[g_sceneTemporalSampleAttempts++];
-    memset(&sample, 0, sizeof(sample));
-    sample.completedFrame = completedFrame;
-    sample.framebuffer = framebuffer;
-    sample.width = 64;
-    sample.height = 32;
-
-    if (!framebuffer || width < sample.width || height < sample.height)
-        return;
-
-    sample.x = width / 2 - sample.width / 2;
-    sample.y = height / 2 - sample.height / 2;
-
-    GLint previousReadFbo = 0;
-    GLint previousPackBuffer = 0;
-    GLint previousPackAlignment = 4;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFbo);
-    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previousPackBuffer);
-    glGetIntegerv(GL_PACK_ALIGNMENT, &previousPackAlignment);
-
-    const bool wasInternal = g_sceneInternalGl;
-    g_sceneInternalGl = true;
-
-    // Record pre-existing GL errors before attributing any error to readback.
-    GLenum pendingError = GL_NO_ERROR;
-    while ((pendingError = glGetError()) != GL_NO_ERROR &&
-           sample.preexistingErrorCount < 8) {
-        if (sample.preexistingGlError == GL_NO_ERROR)
-            sample.preexistingGlError = pendingError;
-        ++sample.preexistingErrorCount;
-    }
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
-    sample.framebufferStatus = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
-    if (sample.framebufferStatus == GL_FRAMEBUFFER_COMPLETE) {
-        unsigned char pixels[64 * 32 * 4] = {};
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(sample.x, sample.y, sample.width, sample.height,
-            GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        sample.readGlError = glGetError();
-        if (sample.readGlError == GL_NO_ERROR) {
-            unsigned long long hash = 14695981039346656037ULL;
-            for (unsigned int i = 0; i < sizeof(pixels); ++i) {
-                hash ^= pixels[i];
-                hash *= 1099511628211ULL;
-            }
-            sample.hash = hash;
-            sample.valid = true;
-
-            for (unsigned int i = 0; i + 1 < g_sceneTemporalSampleAttempts; ++i) {
-                const SceneTemporalSample& previous = g_sceneTemporalSamples[i];
-                if (previous.valid)
-                    sample.changedFromPrevious = previous.hash != sample.hash;
-            }
-            for (unsigned int i = 0; i + 1 < g_sceneTemporalSampleAttempts; ++i) {
-                const SceneTemporalSample& first = g_sceneTemporalSamples[i];
-                if (first.valid) {
-                    sample.changedFromFirst = first.hash != sample.hash;
-                    break;
-                }
-            }
-            ++g_sceneTemporalSampleSuccesses;
-        }
-    }
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previousReadFbo);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)previousPackBuffer);
-    glPixelStorei(GL_PACK_ALIGNMENT, previousPackAlignment);
-    g_sceneInternalGl = wasInternal;
-}
-
 static void EndSceneResolutionRedirect()
 {
     SceneRedirectFrame& frame = g_sceneFrame;
@@ -879,10 +779,7 @@ static void EndSceneResolutionRedirect()
     }
 
     if (fsrPresented) {
-        const unsigned int completedFrame =
-            __sync_add_and_fetch(&g_sceneRedirectFsrCompleted, 1u);
-        CaptureSceneOutputTemporalSignature((GLuint)frame.drawFbo,
-            frame.width, frame.height, completedFrame);
+        __sync_fetch_and_add(&g_sceneRedirectFsrCompleted, 1u);
     } else {
         __sync_fetch_and_add(&g_sceneRedirectFsrFailed, 1u);
         // Preserve the FSR error before the fallback path performs GL calls.
@@ -3888,28 +3785,8 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectTotalClearCalls, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectMaxDrawCalls, __ATOMIC_RELAXED));
     fprintf(f,"\n[FSR Output Temporal Signature]\n");
-    fprintf(f,"Method: center 64x32 RGBA8 readback after successful FSR; checkpoints 1, 30, 60.\n");
-    fprintf(f,"Readback attempts=%u successful=%u\n",
-        g_sceneTemporalSampleAttempts, g_sceneTemporalSampleSuccesses);
-    for (unsigned int i = 0; i < g_sceneTemporalSampleAttempts; ++i) {
-        const SceneTemporalSample& sample = g_sceneTemporalSamples[i];
-        fprintf(f,"sample=%u processedFrame=%u fbo=%u region=%d,%d %dx%d status=0x%X preexistingErrors=%u firstError=0x%X readError=0x%X ",
-            i + 1, sample.completedFrame, sample.framebuffer,
-            sample.x, sample.y, sample.width, sample.height,
-            (unsigned int)sample.framebufferStatus,
-            sample.preexistingErrorCount,
-            (unsigned int)sample.preexistingGlError,
-            (unsigned int)sample.readGlError);
-        if (sample.valid) {
-            fprintf(f,"hash=0x%016llX changedFromPrevious=%s changedFromFirst=%s\n",
-                sample.hash,
-                sample.changedFromPrevious ? "YES" : "NO",
-                sample.changedFromFirst ? "YES" : "NO");
-        } else {
-            fprintf(f,"hash=UNAVAILABLE\n");
-        }
-    }
-    fprintf(f,"Interpretation: changed hashes show pixel variation in this center sample only; unchanged hashes do not prove the full frame is frozen.\n");
+    fprintf(f,"Pixel readback: DISABLED in this performance capture after build #655 confirmed changing center-region hashes.\n");
+    fprintf(f,"No synchronous glReadPixels probe is issued during gameplay in this build.\n");
     fprintf(f,"Present-boundary re-arm: attempts=%u success=%u rejected=%u\n",
         __atomic_load_n(&g_sceneRedirectRearmAttempts, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectRearmSuccess, __ATOMIC_RELAXED),
