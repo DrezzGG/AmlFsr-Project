@@ -726,14 +726,58 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     }
 
     // Present the upscaled result into the caller-selected framebuffer.
+    // Validate both endpoints immediately before the blit: RenderWare may
+    // rotate or retire its destination FBO between scene redirect and present.
     const uint64_t presentStartNs = FSR_MonotonicNs();
+    GLint finalReadFbo = 0, finalDrawFbo = 0;
+    GLint finalReadBuffer = 0, finalDrawBuffer = 0;
+    GLint finalReadAttachmentType = GL_NONE, finalReadAttachmentName = 0;
+    GLint finalDrawAttachmentType = GL_NONE, finalDrawAttachmentName = 0;
+    GLenum finalReadStatus = GL_FRAMEBUFFER_UNSUPPORTED;
+    GLenum finalDrawStatus = GL_FRAMEBUFFER_UNSUPPORTED;
+    GLenum finalPreflightError = GL_NO_ERROR;
+
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_outputFramebuffer);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destinationFramebuffer);
-    glBlitFramebuffer(0, 0, outputWidth, outputHeight,
-                      0, 0, outputWidth, outputHeight,
-                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    CheckPipelineStage("final framebuffer blit");
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &finalReadFbo);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &finalDrawFbo);
+    glGetIntegerv(GL_READ_BUFFER, &finalReadBuffer);
+    glGetIntegerv(GL_DRAW_BUFFER0, &finalDrawBuffer);
+    finalReadStatus = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+    finalDrawStatus = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+
+    if (finalReadFbo != 0) {
+        glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+            &finalReadAttachmentType);
+        glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+            &finalReadAttachmentName);
+    }
+    if (finalDrawFbo != 0) {
+        glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+            &finalDrawAttachmentType);
+        glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+            &finalDrawAttachmentName);
+    }
+    finalPreflightError = glGetError();
+
+    if (finalPreflightError == GL_NO_ERROR &&
+        finalReadStatus == GL_FRAMEBUFFER_COMPLETE &&
+        finalDrawStatus == GL_FRAMEBUFFER_COMPLETE) {
+        glBlitFramebuffer(0, 0, outputWidth, outputHeight,
+                          0, 0, outputWidth, outputHeight,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        CheckPipelineStage("final framebuffer blit");
+    } else if (firstPipelineError == GL_NO_ERROR) {
+        firstPipelineError = finalPreflightError != GL_NO_ERROR
+            ? finalPreflightError : GL_INVALID_FRAMEBUFFER_OPERATION;
+        snprintf(firstPipelineStage, sizeof(firstPipelineStage),
+            "final framebuffer preflight");
+    }
     presentSubmitNs = FSR_MonotonicNs() - presentStartNs;
 
     // Restore the GL state touched by the two compute passes and final blit.
@@ -765,7 +809,16 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     if (error != GL_NO_ERROR)
     {
         char message[128] = {};
-        snprintf(message, sizeof(message), "OpenGL error at %s: 0x%X (EASU id=%u initContext=%p currentContext=%p)", firstPipelineStage[0] ? firstPipelineStage : "pipeline", (unsigned int)error, (unsigned int)g_easuProgram, (void*)g_initializedContext, (void*)eglGetCurrentContext());
+        snprintf(message, sizeof(message),
+            "OpenGL error at %s: 0x%X (read FBO=%d status=0x%X buffer=0x%X color=%d/%d; draw FBO=%d status=0x%X buffer=0x%X color=%d/%d; preflight=0x%X; EASU=%u context=%p/%p)",
+            firstPipelineStage[0] ? firstPipelineStage : "pipeline",
+            (unsigned int)error,
+            finalReadFbo, (unsigned int)finalReadStatus,
+            (unsigned int)finalReadBuffer, finalReadAttachmentType, finalReadAttachmentName,
+            finalDrawFbo, (unsigned int)finalDrawStatus,
+            (unsigned int)finalDrawBuffer, finalDrawAttachmentType, finalDrawAttachmentName,
+            (unsigned int)finalPreflightError, (unsigned int)g_easuProgram,
+            (void*)g_initializedContext, (void*)eglGetCurrentContext());
         SetError(message);
         return false;
     }
