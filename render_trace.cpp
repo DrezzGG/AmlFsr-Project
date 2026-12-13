@@ -862,6 +862,8 @@ void AbandonRenderTraceContext(EGLContext context)
 {
     if (context == EGL_NO_CONTEXT) return;
 
+    const bool abandonedSceneFrame = g_sceneFrame.context == context;
+
     // Context-owned GL names cannot be deleted safely after the EGL context
     // has been destroyed. Drop the names and force fresh allocation if EGL
     // later reuses the same pointer value for another context.
@@ -879,12 +881,78 @@ void AbandonRenderTraceContext(EGLContext context)
         g_sceneCandidateFbo = 0;
         g_sceneCandidateWidth = g_sceneCandidateHeight = 0;
     }
-    if (g_sceneFrame.context == context) {
+    if (abandonedSceneFrame) {
         g_sceneFrame.active = false;
         g_sceneRedirectActive = false;
         g_sceneRedirectTargetBound = false;
+        g_sceneRedirectConsumedForPresent = false;
         g_sceneInternalGl = false;
         memset(&g_sceneFrame, 0, sizeof(g_sceneFrame));
+        __atomic_store_n(&g_sceneLastCompletedDestinationFbo, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_sceneLastCompletedPrivateFbo, 0, __ATOMIC_RELAXED);
+    }
+}
+
+bool BeginRenderTraceInternalGL()
+{
+    const bool previousState = g_sceneInternalGl;
+    g_sceneInternalGl = true;
+    return previousState;
+}
+
+void EndRenderTraceInternalGL(bool previousState)
+{
+    g_sceneInternalGl = previousState;
+}
+
+void SceneResolutionRedirectOnEglContextDetaching(EGLContext context)
+{
+    if (context == EGL_NO_CONTEXT || eglGetCurrentContext() != context)
+        return;
+
+    SceneRedirectFrame& frame = g_sceneFrame;
+    const bool activeFrame = frame.context == context && frame.active;
+    if (activeFrame) {
+        // eglMakeCurrent is about to detach this context. Do not run EASU/RCAS
+        // against an incomplete frame; restore the game's native target while
+        // the old context is still current so resume cannot inherit our private FBO.
+        const bool previousInternalState = BeginRenderTraceInternalGL();
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)frame.readFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
+        glViewport(frame.viewport[0], frame.viewport[1],
+            frame.viewport[2], frame.viewport[3]);
+        glScissor(frame.scissor[0], frame.scissor[1],
+            frame.scissor[2], frame.scissor[3]);
+        if (frame.scissorEnabled) glEnable(GL_SCISSOR_TEST);
+        else glDisable(GL_SCISSOR_TEST);
+        EndRenderTraceInternalGL(previousInternalState);
+
+        frame.active = false;
+        g_sceneRedirectActive = false;
+        g_sceneRedirectTargetBound = false;
+        __sync_fetch_and_add(&g_sceneSurfaceTransitionAborts, 1u);
+    }
+
+    // An EGL detach ends the current presentation scope even when no redirected
+    // frame is active. A later resume must re-enter through a fresh game bind.
+    g_sceneRedirectConsumedForPresent = false;
+    __atomic_store_n(&g_sceneLastCompletedDestinationFbo, -1, __ATOMIC_RELAXED);
+
+    logger->Info("[AML FSR] EGL context detach: context=%p active-frame-restored=%s",
+        (void*)context, activeFrame ? "YES" : "NO");
+
+    char path[1200] = {};
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
+        FILE* file = fopen(path, "a");
+        if (file) {
+            fprintf(file, "\n[EGL Context Detach]\n");
+            fprintf(file, "Context: %p\nActive redirected frame: %s\n",
+                (void*)context, activeFrame ? "YES" : "NO");
+            fprintf(file, "Native draw/read framebuffer and viewport restored before detach: %s\n",
+                activeFrame ? "YES" : "NOT NEEDED");
+            fflush(file);
+            fclose(file);
+        }
     }
 }
 
@@ -2157,6 +2225,7 @@ SDECL_HOOK(void, GlViewport, GLint x, GLint y, GLsizei width, GLsizei height)
 }
 SDECL_HOOK(void, GlActiveTexture, GLenum texture)
 {
+    if (g_sceneInternalGl) { GlActiveTexture(texture); return; }
     if (!g_captureRenderDiagnostics) { GlActiveTexture(texture); return; }
     GlActiveTexture(texture);
     g_activeTextureUnit=texture;
@@ -2165,6 +2234,7 @@ SDECL_HOOK(void, GlActiveTexture, GLenum texture)
 
 SDECL_HOOK(void, GlBindTexture, GLenum target, GLuint texture)
 {
+    if (g_sceneInternalGl) { GlBindTexture(target, texture); return; }
     if (!g_captureRenderDiagnostics) { GlBindTexture(target, texture); return; }
     GlBindTexture(target,texture);
     ++g_bindTextureCalls;
@@ -2186,6 +2256,7 @@ SDECL_HOOK(void, GlBindTexture, GLenum target, GLuint texture)
 
 SDECL_HOOK(void, GlDeleteTextures, GLsizei count, const GLuint* textures)
 {
+    if (g_sceneInternalGl) { GlDeleteTextures(count, textures); return; }
     if (!g_captureRenderDiagnostics) { GlDeleteTextures(count, textures); return; }
     GlDeleteTextures(count,textures);
     ++g_deleteTextureCalls;
@@ -2233,6 +2304,7 @@ SDECL_HOOK(void, GlScissor, GLint x, GLint y, GLsizei width, GLsizei height)
 
 SDECL_HOOK(void, GlUseProgram, GLuint program)
 {
+    if (g_sceneInternalGl) { GlUseProgram(program); return; }
     if (!g_captureRenderDiagnostics) { GlUseProgram(program); return; }
     GlUseProgram(program);
     g_currentProgram=program;
@@ -2838,6 +2910,7 @@ static void RecordFramebufferGeneration(GLuint id, uintptr_t caller)
 }
 SDECL_HOOK(void, GlGenFramebuffers, GLsizei count, GLuint* framebuffers)
 {
+    if (g_sceneInternalGl) { GlGenFramebuffers(count, framebuffers); return; }
     if (!g_captureRenderDiagnostics) { GlGenFramebuffers(count, framebuffers); return; }
     const uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     GlGenFramebuffers(count, framebuffers);
@@ -2848,6 +2921,7 @@ SDECL_HOOK(void, GlGenFramebuffers, GLsizei count, GLuint* framebuffers)
 
 SDECL_HOOK(void, GlDeleteFramebuffers, GLsizei count, const GLuint* framebuffers)
 {
+    if (g_sceneInternalGl) { GlDeleteFramebuffers(count, framebuffers); return; }
     // Lifecycle invalidation must remain active after diagnostic capture is
     // disabled; otherwise a stale FBO name can survive in the redirect snapshot.
     const bool captureDiagnostics = g_captureRenderDiagnostics;
@@ -3003,6 +3077,7 @@ static void SaveAttachment(GLuint fbo, GLenum attachment, GLuint object, GLenum 
 SDECL_HOOK(void, GlTexImage2D, GLenum target, GLint level, GLint internalformat,
     GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void* pixels)
 {
+    if (g_sceneInternalGl) { GlTexImage2D(target, level, internalformat, width, height, border, format, type, pixels); return; }
     if (!g_captureRenderDiagnostics) { GlTexImage2D(target, level, internalformat, width, height, border, format, type, pixels); return; }
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     RecordCaller((void*)caller);
@@ -3032,6 +3107,7 @@ SDECL_HOOK(void, GlTexImage2D, GLenum target, GLint level, GLint internalformat,
 SDECL_HOOK(void, GlTexStorage2D, GLenum target, GLsizei levels, GLenum internalformat,
     GLsizei width, GLsizei height)
 {
+    if (g_sceneInternalGl) { GlTexStorage2D(target, levels, internalformat, width, height); return; }
     if (!g_captureRenderDiagnostics) { GlTexStorage2D(target, levels, internalformat, width, height); return; }
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     RecordCaller((void*)caller);
@@ -3051,6 +3127,7 @@ SDECL_HOOK(void, GlTexStorage2D, GLenum target, GLsizei levels, GLenum internalf
 SDECL_HOOK(void, GlFramebufferTexture2D, GLenum target, GLenum attachment,
     GLenum textarget, GLuint texture, GLint level)
 {
+    if (g_sceneInternalGl) { GlFramebufferTexture2D(target, attachment, textarget, texture, level); return; }
     if (!g_captureRenderDiagnostics) { GlFramebufferTexture2D(target, attachment, textarget, texture, level); return; }
     RecordCaller(__builtin_return_address(0));
     GlFramebufferTexture2D(target, attachment, textarget, texture, level);
@@ -3062,6 +3139,7 @@ SDECL_HOOK(void, GlFramebufferTexture2D, GLenum target, GLenum attachment,
 SDECL_HOOK(void, GlRenderbufferStorage, GLenum target, GLenum internalformat,
     GLsizei width, GLsizei height)
 {
+    if (g_sceneInternalGl) { GlRenderbufferStorage(target, internalformat, width, height); return; }
     if (!g_captureRenderDiagnostics) { GlRenderbufferStorage(target, internalformat, width, height); return; }
     RecordCaller(__builtin_return_address(0));
     GlRenderbufferStorage(target, internalformat, width, height);
@@ -3074,6 +3152,7 @@ SDECL_HOOK(void, GlRenderbufferStorage, GLenum target, GLenum internalformat,
 SDECL_HOOK(void, GlFramebufferRenderbuffer, GLenum target, GLenum attachment,
     GLenum renderbuffertarget, GLuint renderbuffer)
 {
+    if (g_sceneInternalGl) { GlFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer); return; }
     if (!g_captureRenderDiagnostics) { GlFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer); return; }
     RecordCaller(__builtin_return_address(0));
     GlFramebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer);
@@ -3085,6 +3164,7 @@ SDECL_HOOK(void, GlFramebufferRenderbuffer, GLenum target, GLenum attachment,
 SDECL_HOOK(void, GlBlitFramebuffer, GLint sx0, GLint sy0, GLint sx1, GLint sy1,
     GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter)
 {
+    if (g_sceneInternalGl) { GlBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter); return; }
     if (!g_captureRenderDiagnostics) { GlBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter); return; }
     const uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     RecordCaller((void*)caller);
