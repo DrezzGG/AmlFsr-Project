@@ -115,6 +115,25 @@ static uint64_t FSR_MonotonicNs()
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static void AppendFsrInitializationTiming(EGLContext context,
+    uint64_t totalNs, uint64_t easuNs, uint64_t rcasNs,
+    bool success, const char* error)
+{
+    char path[1200] = {};
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) return;
+    FILE* file = fopen(path, "a");
+    if (!file) return;
+    fprintf(file, "\\n[FSR Initialization Timing]\\n");
+    fprintf(file, "EGL context: %p\\n", (void*)context);
+    fprintf(file, "Result: %s\\n", success ? "SUCCESS" : "FAILED");
+    fprintf(file, "EASU compile/link: %.3f ms\\n", (double)easuNs / 1000000.0);
+    fprintf(file, "RCAS compile/link: %.3f ms\\n", (double)rcasNs / 1000000.0);
+    fprintf(file, "Total FSR_Initialize: %.3f ms\\n", (double)totalNs / 1000000.0);
+    if (!success) fprintf(file, "Error: %s\\n", (error && error[0]) ? error : "unknown");
+    fflush(file);
+    fclose(file);
+}
+
 static GLuint CompileComputeProgram(const char* source, const char* label)
 {
     GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
@@ -263,14 +282,26 @@ bool FSR_Initialize()
     g_maxTextureSize = maxTextureSize;
     g_programValidationCountdown = 0;
 
+    const uint64_t initStartNs = FSR_MonotonicNs();
+    uint64_t easuCompileNs = 0, rcasCompileNs = 0;
+    uint64_t stageStartNs = FSR_MonotonicNs();
     g_easuProgram = CompileComputeProgram(kFsrEasuComputeShader, "EASU");
-    if (!g_easuProgram) return false;
+    easuCompileNs = FSR_MonotonicNs() - stageStartNs;
+    if (!g_easuProgram) {
+        AppendFsrInitializationTiming(initContext, FSR_MonotonicNs() - initStartNs,
+            easuCompileNs, 0, false, FSR_GetLastError());
+        return false;
+    }
 
+    stageStartNs = FSR_MonotonicNs();
     g_rcasProgram = CompileComputeProgram(kFsrRcasComputeShader, "RCAS");
+    rcasCompileNs = FSR_MonotonicNs() - stageStartNs;
     if (!g_rcasProgram)
     {
         glDeleteProgram(g_easuProgram);
         g_easuProgram = 0;
+        AppendFsrInitializationTiming(initContext, FSR_MonotonicNs() - initStartNs,
+            easuCompileNs, rcasCompileNs, false, FSR_GetLastError());
         return false;
     }
 
@@ -288,6 +319,8 @@ bool FSR_Initialize()
         (void*)g_initializedContext, (unsigned int)g_easuProgram, (unsigned int)g_rcasProgram);
     snprintf(g_lastError, sizeof(g_lastError), "Ready; awaiting the game's low-resolution scene texture");
     logger->Info("[FSR] EASU and RCAS compute programs compiled for OpenGL ES %d.%d", major, minor);
+    AppendFsrInitializationTiming(initContext, FSR_MonotonicNs() - initStartNs,
+        easuCompileNs, rcasCompileNs, true, NULL);
     return true;
 }
 
