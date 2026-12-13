@@ -2792,15 +2792,18 @@ static void FinalizeSceneRedirectBeforeDestinationTextureSample()
     if (!destinationTextureSampled)
         return;
 
-    // EndSceneResolutionRedirect restores the framebuffer captured when the
-    // scene began (usually the scene FBO). The current draw may already target
-    // the EGL compositor/default framebuffer, so preserve and restore its
-    // actual state around the FSR handoff before allowing this draw to proceed.
-    GLint previousDrawFbo = 0, previousReadFbo = 0;
+    // The trace also saw this texture remain bound during private scene draws.
+    // Finalize only at the observed full-surface compositor stage: EGL default
+    // draw FBO 0 with the original scene/output viewport dimensions.
+    GLint previousDrawFbo = -1, previousReadFbo = 0;
     GLint previousViewport[4] = {}, previousScissor[4] = {};
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFbo);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFbo);
     glGetIntegerv(GL_VIEWPORT, previousViewport);
+    if (previousDrawFbo != 0 ||
+        previousViewport[2] != g_sceneFrame.width ||
+        previousViewport[3] != g_sceneFrame.height)
+        return;
     glGetIntegerv(GL_SCISSOR_BOX, previousScissor);
     const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
 
