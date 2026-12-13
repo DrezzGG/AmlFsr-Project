@@ -2507,8 +2507,8 @@ void InstallRenderWareTraceHooks(void* gameHandle)
     if (selectAddress) { HOOKSYM(RqRenderTargetSelect, gameHandle, selectSymbol); }
     else logger->Error("[AML FSR] RQRenderTarget::Select symbol not found");
 
-    const char* drawIndexedCommandSymbol = "_Z25RQ_Command_rqDrawIndexedRPc";
-    const char* drawNonIndexedCommandSymbol = "_Z28RQ_Command_rqDrawNonIndexedRPc";
+    const char* drawIndexedCommandSymbol = "_Z24RQ_Command_rqDrawIndexedRPc";
+    const char* drawNonIndexedCommandSymbol = "_Z27RQ_Command_rqDrawNonIndexedRPc";
     g_rqDrawIndexedSymbolAddress = aml->GetSym(gameHandle, drawIndexedCommandSymbol);
     g_rqDrawNonIndexedSymbolAddress = aml->GetSym(gameHandle, drawNonIndexedCommandSymbol);
     LogGameSymbol("RQ_Command_rqDrawIndexed", g_rqDrawIndexedSymbolAddress);
