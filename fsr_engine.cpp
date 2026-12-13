@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <EGL/egl.h>
+#include <time.h>
 
 #define A_CPU 1
 #include "third_party/amd_fsr/ffx_a.h"
@@ -103,6 +104,13 @@ static void SetError(const char* message)
 }
 
 const char* FSR_GetLastError() { return g_lastError; }
+
+static uint64_t FSR_MonotonicNs()
+{
+    struct timespec ts = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 static GLuint CompileComputeProgram(const char* source, const char* label)
 {
@@ -443,6 +451,7 @@ void FSR_AbandonContext(EGLContext context)
 bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
                  GLuint destinationFramebuffer, int outputWidth, int outputHeight)
 {
+    const uint64_t processStartNs = FSR_MonotonicNs();
     // FSR_Initialize is cheap for the owning context and rebuilds safely when
     // a new EGL context becomes current; never carry stale GL names forward.
     if (!FSR_Initialize()) return false;
@@ -570,6 +579,9 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     GLint oldSamplerUnit1 = 0;
     GLboolean scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
 
+    const uint64_t stateQueryStartNs = FSR_MonotonicNs();
+    uint64_t stateQueryEndNs = 0, easuSubmitNs = 0, rcasSubmitNs = 0;
+    uint64_t presentSubmitNs = 0, restoreNs = 0;
     GLenum firstPipelineError = GL_NO_ERROR;
     char firstPipelineStage[80] = {};
     auto CheckPipelineStage = [&](const char* stage) {
@@ -629,10 +641,12 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, g_constantsBuffer);
     CheckPipelineStage("uniform buffer setup");
 
+    stateQueryEndNs = FSR_MonotonicNs();
     const GLuint groupsX = (GLuint)((outputWidth + 15) / 16);
     const GLuint groupsY = (GLuint)((outputHeight + 15) / 16);
 
     // Pass 1: AMD EASU edge-adaptive spatial upsampling.
+    const uint64_t easuStartNs = FSR_MonotonicNs();
     glUseProgram(g_easuProgram);
     GLint boundEasuProgram = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &boundEasuProgram);
@@ -661,8 +675,10 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     CheckPipelineStage("EASU glDispatchCompute");
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
     CheckPipelineStage("EASU glMemoryBarrier");
+    easuSubmitNs = FSR_MonotonicNs() - easuStartNs;
 
     // Pass 2: AMD RCAS contrast-adaptive sharpening, writing to a distinct target.
+    const uint64_t rcasStartNs = FSR_MonotonicNs();
     glUseProgram(g_rcasProgram);
     glBindTexture(GL_TEXTURE_2D, g_intermediateTexture);
     glBindImageTexture(2, g_outputTexture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
@@ -670,8 +686,10 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT |
                     GL_TEXTURE_FETCH_BARRIER_BIT);
     CheckPipelineStage("RCAS dispatch and barrier");
+    rcasSubmitNs = FSR_MonotonicNs() - rcasStartNs;
 
     // Present the upscaled result into the caller-selected framebuffer.
+    const uint64_t presentStartNs = FSR_MonotonicNs();
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_outputFramebuffer);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destinationFramebuffer);
@@ -679,8 +697,10 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
                       0, 0, outputWidth, outputHeight,
                       GL_COLOR_BUFFER_BIT, GL_LINEAR);
     CheckPipelineStage("final framebuffer blit");
+    presentSubmitNs = FSR_MonotonicNs() - presentStartNs;
 
     // Restore the GL state touched by the two compute passes and final blit.
+    const uint64_t restoreStartNs = FSR_MonotonicNs();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldRead);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldDraw);
     glBindImageTexture(2, (GLuint)oldImageName, oldImageLevel,
@@ -702,6 +722,7 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     glScissor(oldScissorBox[0], oldScissorBox[1], oldScissorBox[2], oldScissorBox[3]);
     if (scissorEnabled) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
     CheckPipelineStage("GL state restoration");
+    restoreNs = FSR_MonotonicNs() - restoreStartNs;
 
     GLenum error = firstPipelineError;
     if (error != GL_NO_ERROR)
@@ -714,5 +735,24 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
 
     snprintf(g_lastError, sizeof(g_lastError), "EASU + RCAS completed: %dx%d -> %dx%d",
              sourceWidth, sourceHeight, outputWidth, outputHeight);
+
+    // CPU submission timings only; GPU execution time is not measured here.
+    static uint64_t frames = 0, totalNs = 0, stateNs = 0;
+    static uint64_t easuNs = 0, rcasNs = 0, presentNs = 0, restoreTotalNs = 0;
+    const uint64_t processEndNs = FSR_MonotonicNs();
+    totalNs += processEndNs >= processStartNs ? processEndNs - processStartNs : 0;
+    stateNs += stateQueryEndNs >= stateQueryStartNs ? stateQueryEndNs - stateQueryStartNs : 0;
+    easuNs += easuSubmitNs; rcasNs += rcasSubmitNs;
+    presentNs += presentSubmitNs; restoreTotalNs += restoreNs;
+    ++frames;
+    if (frames >= 120) {
+        const double divisor = (double)frames * 1000000.0;
+        logger->Info("[FSR PERF CPU-SUBMIT avg ms/frame] total=%.3f state-query/setup=%.3f EASU-submit=%.3f RCAS-submit=%.3f present-submit=%.3f restore=%.3f frames=%llu",
+            (double)totalNs/divisor, (double)stateNs/divisor,
+            (double)easuNs/divisor, (double)rcasNs/divisor,
+            (double)presentNs/divisor, (double)restoreTotalNs/divisor,
+            (unsigned long long)frames);
+        frames = totalNs = stateNs = easuNs = rcasNs = presentNs = restoreTotalNs = 0;
+    }
     return true;
 }
