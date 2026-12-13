@@ -1016,6 +1016,177 @@ void SceneResolutionRedirectOnSuccessfulPresent()
     // where the game happens to rebind the target.
     TryRearmSceneResolutionRedirectForNextFrame();
 }
+
+
+// A pause/resume or window-surface replacement is a hard boundary for the
+// private scene redirect. Restore the native target while its owning EGL
+// context is still current, then force the next redirect to be discovered
+// from fresh RenderWare/GL activity instead of reusing stale frame state.
+static void ResetSceneRedirectLifecycleState(
+    EGLContext context, bool contextLost, EGLSurface replacementSurface,
+    const char* reason)
+{
+    SceneRedirectFrame& frame = g_sceneFrame;
+    const EGLContext currentContext = eglGetCurrentContext();
+    const bool ownsCurrentThreadState =
+        (context != EGL_NO_CONTEXT &&
+         (currentContext == context || frame.context == context));
+
+    bool nativeTargetRestored = false;
+    if (!contextLost && context != EGL_NO_CONTEXT &&
+        currentContext == context && frame.context == context && frame.active)
+    {
+        const bool previousInternalState = g_sceneInternalGl;
+        g_sceneInternalGl = true;
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)frame.readFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
+
+        GLint restoreWidth = frame.viewport[2];
+        GLint restoreHeight = frame.viewport[3];
+        if (frame.drawFbo == 0 && replacementSurface != EGL_NO_SURFACE)
+        {
+            EGLint surfaceWidth = 0, surfaceHeight = 0;
+            const EGLDisplay display = eglGetCurrentDisplay();
+            if (display != EGL_NO_DISPLAY &&
+                eglQuerySurface(display, replacementSurface, EGL_WIDTH, &surfaceWidth) &&
+                eglQuerySurface(display, replacementSurface, EGL_HEIGHT, &surfaceHeight) &&
+                surfaceWidth > 0 && surfaceHeight > 0)
+            {
+                restoreWidth = surfaceWidth;
+                restoreHeight = surfaceHeight;
+            }
+        }
+        if (frame.drawFbo == 0 && restoreWidth > 0 && restoreHeight > 0)
+            glViewport(0, 0, restoreWidth, restoreHeight);
+        else
+            glViewport(frame.viewport[0], frame.viewport[1],
+                frame.viewport[2], frame.viewport[3]);
+
+        glScissor(frame.scissor[0], frame.scissor[1],
+            frame.scissor[2], frame.scissor[3]);
+        if (frame.scissorEnabled) glEnable(GL_SCISSOR_TEST);
+        else glDisable(GL_SCISSOR_TEST);
+
+        g_sceneInternalGl = previousInternalState;
+        nativeTargetRestored = true;
+    }
+
+    if (ownsCurrentThreadState)
+    {
+        memset(&frame, 0, sizeof(frame));
+        g_sceneRedirectActive = false;
+        g_sceneRedirectTargetBound = false;
+        g_sceneRedirectConsumedForPresent = false;
+        g_sceneInternalGl = false;
+
+        // Do not let pre-pause geometry satisfy the post-resume gameplay gate.
+        g_presentDrawCalls = 0;
+        g_presentTriangleDrawCalls = 0;
+        g_presentTriangleVertices = 0;
+        g_presentTriangleStripDrawCalls = 0;
+        g_presentTriangleStripVertices = 0;
+        g_presentTriangleFanDrawCalls = 0;
+        g_presentTriangleFanVertices = 0;
+        g_lastPresentedDrawCalls = 0;
+        g_lastPresentedTriangleDrawCalls = 0;
+        g_lastPresentedTriangleVertices = 0;
+        g_lastPresentedTriangleStripDrawCalls = 0;
+        g_lastPresentedTriangleStripVertices = 0;
+        g_lastPresentedTriangleFanDrawCalls = 0;
+        g_lastPresentedTriangleFanVertices = 0;
+        memset(g_presentModeDraws, 0, sizeof(g_presentModeDraws));
+        memset(g_presentModeVertices, 0, sizeof(g_presentModeVertices));
+        memset(g_lastPresentedModeDraws, 0, sizeof(g_lastPresentedModeDraws));
+        memset(g_lastPresentedModeVertices, 0, sizeof(g_lastPresentedModeVertices));
+        g_sceneModeGenerationSeen = GetFSRModeGeneration();
+    }
+
+    // Candidate FBO metadata must be reacquired after any EGL lifecycle change.
+    if (context == EGL_NO_CONTEXT || g_sceneCandidateContext == context)
+    {
+        g_sceneCandidateRwTarget = 0;
+        g_sceneCandidateFbo = 0;
+        g_sceneCandidateContext = EGL_NO_CONTEXT;
+        g_sceneCandidateWidth = g_sceneCandidateHeight = 0;
+    }
+
+    __atomic_store_n(&g_sceneLastCompletedDestinationFbo, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedPrivateFbo, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedWidth, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedHeight, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedLowWidth, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedLowHeight, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedFsrOk, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_scenePreSwapSnapshotValid, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_scenePresentSnapshotValid, false, __ATOMIC_RELEASE);
+
+    if (contextLost &&
+        (context == EGL_NO_CONTEXT || g_sceneTargetContext == context))
+    {
+        // The context's GL objects are no longer valid. Drop names only; never
+        // issue glDelete* against a lost or non-current context.
+        g_sceneTargetFbo = 0;
+        g_sceneTargetTexture = 0;
+        g_sceneTargetDepthStencil = 0;
+        g_sceneTargetContext = EGL_NO_CONTEXT;
+        g_sceneTargetWidth = g_sceneTargetHeight = 0;
+        g_sceneTargetLowWidth = g_sceneTargetLowHeight = 0;
+    }
+
+    char path[1200] = {};
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path)))
+    {
+        FILE* file = fopen(path, "a");
+        if (file)
+        {
+            fprintf(file, "\n[FSR EGL Lifecycle Reset]\n");
+            fprintf(file, "Reason: %s\n", reason ? reason : "unspecified");
+            fprintf(file, "Context: %p current: %p replacement surface: %p\n",
+                (void*)context, (void*)currentContext, (void*)replacementSurface);
+            fprintf(file, "Native target restored before detach: %s\n",
+                nativeTargetRestored ? "YES" : "NOT REQUIRED");
+            fprintf(file, "Context-owned GL names dropped: %s\n",
+                contextLost ? "YES" : "NO");
+            fprintf(file, "Fresh gameplay geometry required before redirect rearm: %s\n",
+                ownsCurrentThreadState ? "YES" : "NO");
+            fflush(file);
+            fclose(file);
+        }
+    }
+    if (logger)
+        logger->Info("[AML FSR] EGL lifecycle reset: reason=%s context=%p restored=%s context-lost=%s",
+            reason ? reason : "unspecified", (void*)context,
+            nativeTargetRestored ? "YES" : "NO",
+            contextLost ? "YES" : "NO");
+}
+
+void SceneResolutionRedirectOnEglContextDetaching(EGLContext context)
+{
+    if (context == EGL_NO_CONTEXT || eglGetCurrentContext() != context)
+        return;
+    ResetSceneRedirectLifecycleState(
+        context, false, EGL_NO_SURFACE, "BEFORE_EGL_CONTEXT_DETACH_OR_SWITCH");
+}
+
+void SceneResolutionRedirectOnEglSurfaceTransition(
+    EGLContext context, EGLSurface previousSurface, EGLSurface newSurface)
+{
+    if (context == EGL_NO_CONTEXT || previousSurface == newSurface ||
+        eglGetCurrentContext() != context)
+        return;
+    ResetSceneRedirectLifecycleState(
+        context, false, newSurface, "EGL_DRAW_OR_READ_SURFACE_REBOUND");
+}
+
+void SceneResolutionRedirectOnEglContextLost(EGLContext context)
+{
+    if (context == EGL_NO_CONTEXT)
+        return;
+    ResetSceneRedirectLifecycleState(
+        context, true, EGL_NO_SURFACE, "EGL_CONTEXT_LOST_OR_DESTROYED");
+}
+
 static GLuint g_lastDrawFbo = 0;
 static GLint g_lastDrawViewport[4] = {};
 static GLuint g_lastDrawProgram = 0;

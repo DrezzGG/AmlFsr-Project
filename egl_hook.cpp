@@ -480,6 +480,7 @@ SDECL_HOOK(EGLBoolean, EglDestroyContext,
         {
             FSR_AbandonContext(context);
             AbandonRenderTraceContext(context);
+            SceneResolutionRedirectOnEglContextLost(context);
             if (context == g_lastObservedContext)
                 g_lastObservedContext = EGL_NO_CONTEXT;
         }
@@ -493,26 +494,67 @@ SDECL_HOOK(EGLBoolean, EglMakeCurrent,
     const EGLContext previousContext = eglGetCurrentContext();
     const EGLSurface previousDraw = eglGetCurrentSurface(EGL_DRAW);
     const EGLSurface previousRead = eglGetCurrentSurface(EGL_READ);
+    const EGLContext pendingContextBeforeMakeCurrent = g_pendingDestroyedContext;
+
+    // A redirect may still own a private FBO when Android pauses the app or
+    // replaces its window surface. Restore the native target BEFORE EGL makes
+    // the old context non-current; after that point its GL state is unavailable.
+    const bool eglBindingWillChange =
+        previousContext != EGL_NO_CONTEXT &&
+        (previousContext != context || previousDraw != draw || previousRead != read);
+    if (eglBindingWillChange)
+        SceneResolutionRedirectOnEglContextDetaching(previousContext);
+
     EGLBoolean result = EglMakeCurrent(display, draw, read, context);
     if (result == EGL_TRUE) {
         AppendEglLifecycleEvent(previousContext, previousDraw, previousRead,
             eglGetCurrentContext(), eglGetCurrentSurface(EGL_DRAW),
             eglGetCurrentSurface(EGL_READ));
     }
-    // eglMakeCurrent may be called repeatedly during GTA startup and gameplay.
-    // Avoid a syscall + thread-name lookup + disk-backed log write on every call.
-    // Successful context changes are logged below; retain explicit failure logs.
-    if (result != EGL_TRUE)
+
+    if (result != EGL_TRUE) {
+        const EGLint eglError = eglGetError();
         logger->Error("[AML FSR] eglMakeCurrent failed: requestedContext=%p draw=%p read=%p eglError=0x%X",
-            (void*)context, (void*)draw, (void*)read, (unsigned int)eglGetError());
-    if (result == EGL_TRUE && g_pendingDestroyedContext != EGL_NO_CONTEXT &&
-        context != g_pendingDestroyedContext)
+            (void*)context, (void*)draw, (void*)read, (unsigned int)eglError);
+        if (eglError == EGL_CONTEXT_LOST) {
+            if (previousContext != EGL_NO_CONTEXT) {
+                FSR_AbandonContext(previousContext);
+                AbandonRenderTraceContext(previousContext);
+                SceneResolutionRedirectOnEglContextLost(previousContext);
+                if (g_lastObservedContext == previousContext)
+                    g_lastObservedContext = EGL_NO_CONTEXT;
+            }
+            if (context != EGL_NO_CONTEXT && context != previousContext) {
+                FSR_AbandonContext(context);
+                AbandonRenderTraceContext(context);
+                SceneResolutionRedirectOnEglContextLost(context);
+                if (g_lastObservedContext == context)
+                    g_lastObservedContext = EGL_NO_CONTEXT;
+            }
+        }
+        return result;
+    }
+
+    if (pendingContextBeforeMakeCurrent != EGL_NO_CONTEXT &&
+        context != pendingContextBeforeMakeCurrent)
     {
-        FSR_AbandonContext(g_pendingDestroyedContext);
-        AbandonRenderTraceContext(g_pendingDestroyedContext);
-        if (g_lastObservedContext == g_pendingDestroyedContext)
+        FSR_AbandonContext(pendingContextBeforeMakeCurrent);
+        AbandonRenderTraceContext(pendingContextBeforeMakeCurrent);
+        SceneResolutionRedirectOnEglContextLost(pendingContextBeforeMakeCurrent);
+        if (g_lastObservedContext == pendingContextBeforeMakeCurrent)
             g_lastObservedContext = EGL_NO_CONTEXT;
-        g_pendingDestroyedContext = EGL_NO_CONTEXT;
+        if (g_pendingDestroyedContext == pendingContextBeforeMakeCurrent)
+            g_pendingDestroyedContext = EGL_NO_CONTEXT;
+    }
+
+    // A context/surface rebind invalidates old redirect targets and gameplay
+    // gate samples. Keep the FSR GL objects when the context itself survived;
+    // FSR_Initialize can then reuse its valid pipeline on this same context.
+    if (context != EGL_NO_CONTEXT &&
+        (previousContext != context || previousDraw != draw || previousRead != read))
+    {
+        SceneResolutionRedirectOnEglSurfaceTransition(
+            context, previousDraw, draw);
     }
     if (result == EGL_TRUE && context != EGL_NO_CONTEXT && context != g_lastObservedContext)
     {
@@ -669,7 +711,24 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     // issued hundreds of scissored clears per presented frame.
     SceneResolutionRedirectCapturePresentBoundary();
     EGLBoolean result = EglSwapBuffers(display, surface);
-    if (result == EGL_TRUE) SceneResolutionRedirectOnSuccessfulPresent();
+    if (result == EGL_TRUE) {
+        SceneResolutionRedirectOnSuccessfulPresent();
+    } else {
+        const EGLint eglError = eglGetError();
+        logger->Error("[AML FSR] eglSwapBuffers failed: surface=%p eglError=0x%X",
+            (void*)surface, (unsigned int)eglError);
+        const EGLContext currentContext = eglGetCurrentContext();
+        if (eglError == EGL_CONTEXT_LOST && currentContext != EGL_NO_CONTEXT) {
+            FSR_AbandonContext(currentContext);
+            AbandonRenderTraceContext(currentContext);
+            SceneResolutionRedirectOnEglContextLost(currentContext);
+            if (g_lastObservedContext == currentContext)
+                g_lastObservedContext = EGL_NO_CONTEXT;
+        } else if (eglError == EGL_BAD_SURFACE && currentContext != EGL_NO_CONTEXT) {
+            SceneResolutionRedirectOnEglSurfaceTransition(
+                currentContext, surface, EGL_NO_SURFACE);
+        }
+    }
     if(captureBoundary)RenderTraceOnSwapEnd(result==EGL_TRUE);
     if (result == EGL_TRUE && captureBoundary)
     {
