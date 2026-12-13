@@ -18,7 +18,7 @@
 
 static unsigned long long GetMonotonicTimestampNs();
 
-static const bool kEnableSceneRedirectForDiagnosticBuild = false; // Keep native scene output while locating the real 3D command path.
+static const bool kEnableSceneRedirectForDiagnosticBuild = true; // Enable the guarded gameplay-only redirect at the verified GTA backbuffer callsite.
 
 #ifndef AML_FSR_BUILD_ID
 #define AML_FSR_BUILD_ID "UNKNOWN_BUILD"
@@ -2963,7 +2963,7 @@ void AppendRenderTraceDiagnostic()
     fprintf(f,"FSR preset: %s (%d)\n", GetFSRPresetName(GetFSRPreset()), GetFSRPreset());
     fprintf(f,"FSR render scale target: %d%%\n", GetFSRScalePercent());
     fprintf(f,"FSR RCAS sharpness: %d%%\n", GetFSRSharpnessPercent());
-    fprintf(f,"Scene redirect: %s (diagnostic build gate; native rendering fallback)\n",
+    fprintf(f,"Scene redirect: %s (verified GTA backbuffer callsite; gameplay complexity gate; native fallback)\n",
         kEnableSceneRedirectForDiagnosticBuild ? "ENABLED" : "DISABLED");
     fprintf(f,"[Gameplay Scene Complexity Gate]\n");
     fprintf(f,"Rule: previous presented frame must have >=12 GL_TRIANGLES draws with >=1200 vertices\n");
