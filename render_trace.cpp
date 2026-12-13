@@ -347,6 +347,9 @@ static volatile int g_sceneLastCompletedHeight = 0;
 static volatile int g_sceneLastCompletedLowWidth = 0;
 static volatile int g_sceneLastCompletedLowHeight = 0;
 static volatile int g_sceneLastCompletedFsrOk = 0;
+static volatile GLint g_scenePresentDrawFbo = -1;
+static volatile GLint g_scenePresentReadFbo = -1;
+static volatile bool g_scenePresentSnapshotValid = false;
 static volatile bool g_scenePresentCorrelationLogged = false;
 static volatile int g_sceneRedirectLastReason = kSceneRejectNone;
 static volatile GLint g_sceneRedirectLastDrawFbo = -1;
@@ -737,6 +740,9 @@ void SceneResolutionRedirectOnSuccessfulPresent()
         GLint presentDrawFbo = -1, presentReadFbo = -1;
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &presentDrawFbo);
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &presentReadFbo);
+        __atomic_store_n(&g_scenePresentDrawFbo, presentDrawFbo, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_scenePresentReadFbo, presentReadFbo, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_scenePresentSnapshotValid, true, __ATOMIC_RELEASE);
         const GLint sceneDestination = __atomic_load_n(&g_sceneLastCompletedDestinationFbo, __ATOMIC_RELAXED);
         const GLuint privateTarget = __atomic_load_n(&g_sceneLastCompletedPrivateFbo, __ATOMIC_RELAXED);
         logger->Info("[AML FSR] Scene-to-present correlation: scene destination FBO=%d private low-res FBO=%u FSR=%s size=%dx%d low=%dx%d | present-bound draw=%d read=%d | destination-matches-present=%s",
@@ -3152,6 +3158,25 @@ void AppendRenderTraceDiagnostic()
     fprintf(f,"Private scene target: FBO=%u colorTexture=%u depthRenderbuffer=%u size=%dx%d low=%dx%d\n",
         g_sceneTargetFbo, g_sceneTargetTexture, g_sceneTargetDepthStencil,
         g_sceneTargetWidth, g_sceneTargetHeight, g_sceneTargetLowWidth, g_sceneTargetLowHeight);
+
+    fprintf(f,"\\n[Scene-to-present FSR Correlation]\\n");
+    if (__atomic_load_n(&g_scenePresentSnapshotValid, __ATOMIC_ACQUIRE)) {
+        const GLint sceneDestination = __atomic_load_n(&g_sceneLastCompletedDestinationFbo, __ATOMIC_RELAXED);
+        const GLint presentDraw = __atomic_load_n(&g_scenePresentDrawFbo, __ATOMIC_RELAXED);
+        const GLint presentRead = __atomic_load_n(&g_scenePresentReadFbo, __ATOMIC_RELAXED);
+        fprintf(f,"Scene destination FBO=%d private low-res FBO=%u FSR=%s\\n",
+            sceneDestination,
+            __atomic_load_n(&g_sceneLastCompletedPrivateFbo, __ATOMIC_RELAXED),
+            __atomic_load_n(&g_sceneLastCompletedFsrOk, __ATOMIC_RELAXED) ? "OK" : "FALLBACK");
+        fprintf(f,"Scene size=%dx%d low=%dx%d | present-bound draw=%d read=%d | destination-matches-present=%s\\n",
+            __atomic_load_n(&g_sceneLastCompletedWidth, __ATOMIC_RELAXED),
+            __atomic_load_n(&g_sceneLastCompletedHeight, __ATOMIC_RELAXED),
+            __atomic_load_n(&g_sceneLastCompletedLowWidth, __ATOMIC_RELAXED),
+            __atomic_load_n(&g_sceneLastCompletedLowHeight, __ATOMIC_RELAXED),
+            presentDraw, presentRead, sceneDestination == presentDraw ? "YES" : "NO");
+    } else {
+        fprintf(f,"No successful-present framebuffer snapshot captured after FSR completion.\\n");
+    }
 
     fprintf(f,"\\n[Native Main Frame Boundaries - GTA SA 2.00]\n");
     fprintf(f,"Idle symbol=%p hook=%s calls=%u\n",
