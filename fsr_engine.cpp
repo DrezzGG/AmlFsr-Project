@@ -144,14 +144,14 @@ static void AppendFsrCpuSubmissionTiming(uint64_t frames,
     FILE* file = fopen(path, "a");
     if (!file) return;
     const double divisor = (double)frames * 1000000.0;
-    fprintf(file, "\\n[FSR CPU Submission Timing]\\n");
-    fprintf(file, "Successful FSR samples: %llu\\n",
+    fprintf(file, "\n[FSR CPU Submission Timing]\n");
+    fprintf(file, "Successful FSR samples: %llu\n",
         (unsigned long long)frames);
-    fprintf(file, "Average CPU submit ms/frame: total=%.3f state-query/setup=%.3f EASU-submit=%.3f RCAS-submit=%.3f present-submit=%.3f restore=%.3f\\n",
+    fprintf(file, "Average CPU submit ms/frame: total=%.3f state-query/setup=%.3f EASU-submit=%.3f RCAS-submit=%.3f present-submit=%.3f restore=%.3f\n",
         (double)totalNs / divisor, (double)stateNs / divisor,
         (double)easuNs / divisor, (double)rcasNs / divisor,
         (double)presentNs / divisor, (double)restoreNs / divisor);
-    fprintf(file, "Note: CPU-side submission time only; this is not GPU execution time.\\n");
+    fprintf(file, "Note: CPU-side submission time only; this is not GPU execution time.\n");
     fflush(file);
     fclose(file);
 }
