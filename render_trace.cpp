@@ -14,6 +14,43 @@
 #include "renderer_config.h"
 #include "fsr_engine.h"
 
+typedef void (*HudSetHelpMessageFn)(const char*, unsigned short*, bool, bool, bool, unsigned int);
+static HudSetHelpMessageFn g_hudSetHelpMessage = NULL;
+static volatile int g_renderTraceStatus = 0;
+static int g_lastHudLogStatus = 0;
+static unsigned long long g_lastHudLogRefreshNs = 0;
+
+void SetRenderTraceStatus(int status)
+{
+    if (status < 0 || status > 2) return;
+    __atomic_store_n(&g_renderTraceStatus, status, __ATOMIC_RELEASE);
+}
+
+static void UpdateInGameLogStatus()
+{
+    if (!g_hudSetHelpMessage) return;
+    const int status = __atomic_load_n(&g_renderTraceStatus, __ATOMIC_ACQUIRE);
+    if (status == 0) return;
+
+    const unsigned long long now = GetMonotonicTimestampNs();
+    if (status == 1) {
+        // Refresh the native HUD help message while capture is still running,
+        // so the status remains visible instead of flashing once.
+        if (g_lastHudLogStatus == 1 && now - g_lastHudLogRefreshNs < 1000000000ULL)
+            return;
+        g_hudSetHelpMessage("Log Masih Membaca", NULL, false, false, false, 2500);
+        g_lastHudLogStatus = 1;
+        g_lastHudLogRefreshNs = now;
+        return;
+    }
+
+    if (g_lastHudLogStatus != 2) {
+        g_hudSetHelpMessage("Log Sudah Selesai", NULL, false, false, false, 6000);
+        g_lastHudLogStatus = 2;
+        g_lastHudLogRefreshNs = now;
+    }
+}
+
 // Experimental E2 integration build: enable guarded RenderWare scene redirection.
 // Redirect only a validated matching scene target; all failed checks retain the native framebuffer.
 static const bool kEnableSceneRedirectForDiagnosticBuild = false; // Keep native scene output while locating the real 3D command path.
@@ -2047,6 +2084,7 @@ SDECL_HOOK(void, RqRenderTargetSelect, void* target, bool force)
 SDECL_HOOK(int, RwOpenGLCameraBeginUpdate, void* self, void* camera, int flags)
 {
     int result = RwOpenGLCameraBeginUpdate(self, camera, flags);
+    UpdateInGameLogStatus();
     RecordRenderQueueCommandEvent(2u,(uintptr_t)camera,(uintptr_t)__builtin_return_address(0));
     __atomic_store_n(&g_activeCamera, (uintptr_t)camera, __ATOMIC_RELEASE);
     g_threadActiveCamera = (uintptr_t)camera;
@@ -2482,6 +2520,12 @@ void InstallRenderWareTraceHooks(void* gameHandle)
     if (g_altSwapSymbolAddress) HOOKSYM(EmuSwapAltRenderTarget, gameHandle, altSwapSymbol);
     if (g_altIsSymbolAddress) HOOKSYM(EmuIsAltRenderTarget, gameHandle, altIsSymbol);
     if (g_altDrawingSymbolAddress) HOOKSYM(EmuIsAltDrawing, gameHandle, altDrawingSymbol);
+
+    const char* hudHelpMessageSymbol = "_ZN4CHud14SetHelpMessageEPKcPtbbbj";
+    g_hudSetHelpMessage = (HudSetHelpMessageFn)aml->GetSym(gameHandle, hudHelpMessageSymbol);
+    LogGameSymbol("CHud::SetHelpMessage", (uintptr_t)g_hudSetHelpMessage);
+    if (!g_hudSetHelpMessage)
+        logger->Error("[AML FSR] In-game log status HUD unavailable; file diagnostics remain active");
 
     const char* selectSymbol = "_ZN14RQRenderTarget6SelectEPS_b";
     const char* viewportSymbol = "_ZN14RQRenderTarget8ViewportEiijj";
