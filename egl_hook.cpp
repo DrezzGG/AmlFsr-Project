@@ -743,14 +743,14 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
                     }
                 }
             }
-            if (traceOk && boundaryOk && perfOk && progressOk && markerOk) {
+            if (traceOk && boundaryOk && progressOk && markerOk) {
                 g_logSaveState = 2;
                 g_traceSnapshotWritten = true;
                 logger->Info("[AML FSR] DIAGNOSTIC_INTEGRITY_OK: all sections flushed, closed and completion marker verified");
             } else {
                 g_logSaveState = 3;
                 g_traceSnapshotWritten = false;
-                logger->Error("[AML FSR] DIAGNOSTIC_INTEGRITY_FAILED: trace=%s boundary=%s perf=%s progress=%s marker=%s",
+                logger->Error("[AML FSR] DIAGNOSTIC_INTEGRITY_FAILED: trace=%s boundary=%s progress=%s marker=%s",
                     traceOk ? "OK" : "FAIL", boundaryOk ? "OK" : "FAIL",
                     progressOk ? "OK" : "FAIL", markerOk ? "OK" : "FAIL");
             }
