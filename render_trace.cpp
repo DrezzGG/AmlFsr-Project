@@ -2990,14 +2990,14 @@ void AppendRenderTraceDiagnostic()
         g_sceneTargetFbo, g_sceneTargetTexture, g_sceneTargetDepthStencil,
         g_sceneTargetWidth, g_sceneTargetHeight, g_sceneTargetLowWidth, g_sceneTargetLowHeight);
 
-    fprintf(f,"\\n[Native Main Frame Boundaries - GTA SA 2.00]\\n");
-    fprintf(f,"Idle symbol=%p hook=%s calls=%u\\n",
+    fprintf(f,"\\n[Native Main Frame Boundaries - GTA SA 2.00]\n");
+    fprintf(f,"Idle symbol=%p hook=%s calls=%u\n",
         (void*)g_idleSymbolAddress, g_idleHookInstalled ? "INSTALLED" : "FAILED",
         __atomic_load_n(&g_idleCalls, __ATOMIC_RELAXED));
-    fprintf(f,"Render2dStuff symbol=%p hook=%s calls=%u\\n",
+    fprintf(f,"Render2dStuff symbol=%p hook=%s calls=%u\n",
         (void*)g_render2dSymbolAddress, g_render2dHookInstalled ? "INSTALLED" : "FAILED",
         __atomic_load_n(&g_render2dCalls, __ATOMIC_RELAXED));
-    fprintf(f,"Idle entry: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\\n",
+    fprintf(f,"Idle entry: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\n",
         g_idleEntrySnapshot.threadId, (void*)g_idleEntrySnapshot.context,
         (void*)g_idleEntrySnapshot.surface, g_idleEntrySnapshot.drawFbo,
         g_idleEntrySnapshot.viewport[0], g_idleEntrySnapshot.viewport[1],
@@ -3005,7 +3005,7 @@ void AppendRenderTraceDiagnostic()
         (void*)g_idleEntrySnapshot.rwTarget,
         (unsigned int)g_idleEntrySnapshot.callerOffset,
         g_idleEntrySnapshot.timestampNs);
-    fprintf(f,"Idle exit: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\\n",
+    fprintf(f,"Idle exit: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\n",
         g_idleExitSnapshot.threadId, (void*)g_idleExitSnapshot.context,
         (void*)g_idleExitSnapshot.surface, g_idleExitSnapshot.drawFbo,
         g_idleExitSnapshot.viewport[0], g_idleExitSnapshot.viewport[1],
@@ -3013,7 +3013,7 @@ void AppendRenderTraceDiagnostic()
         (void*)g_idleExitSnapshot.rwTarget,
         (unsigned int)g_idleExitSnapshot.callerOffset,
         g_idleExitSnapshot.timestampNs);
-    fprintf(f,"Render2d entry: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\\n",
+    fprintf(f,"Render2d entry: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\n",
         g_render2dEntrySnapshot.threadId, (void*)g_render2dEntrySnapshot.context,
         (void*)g_render2dEntrySnapshot.surface, g_render2dEntrySnapshot.drawFbo,
         g_render2dEntrySnapshot.viewport[0], g_render2dEntrySnapshot.viewport[1],
@@ -3021,7 +3021,7 @@ void AppendRenderTraceDiagnostic()
         (void*)g_render2dEntrySnapshot.rwTarget,
         (unsigned int)g_render2dEntrySnapshot.callerOffset,
         g_render2dEntrySnapshot.timestampNs);
-    fprintf(f,"Render2d exit: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\\n",
+    fprintf(f,"Render2d exit: tid=%u context=%p surface=%p FBO=%d viewport=%d,%d %dx%d RWTarget=%p caller+0x%X time=%llu\n",
         g_render2dExitSnapshot.threadId, (void*)g_render2dExitSnapshot.context,
         (void*)g_render2dExitSnapshot.surface, g_render2dExitSnapshot.drawFbo,
         g_render2dExitSnapshot.viewport[0], g_render2dExitSnapshot.viewport[1],
