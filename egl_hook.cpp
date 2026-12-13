@@ -266,6 +266,7 @@ static EGLint g_liveFrameWidth = 0, g_liveFrameHeight = 0;
 static EGLint g_liveLowWidth = 0, g_liveLowHeight = 0;
 typedef void (GL_APIENTRYP PFN_DREZZ_EGL_BLIT_FRAMEBUFFER)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 static PFN_DREZZ_EGL_BLIT_FRAMEBUFFER g_liveBlitFramebuffer = NULL;
+static bool g_liveFrameProbeSkipped = false;
 
 // One-shot presentation-boundary integration probe. It copies the completed
 // back buffer into a private low-resolution RGBA8 target, runs EASU+RCAS,
@@ -319,8 +320,15 @@ static bool RunLiveFrameProbe(EGLDisplay display, EGLSurface surface)
 
     if (readFbo != 0 || drawFbo != 0)
     {
-        char msg[160]; snprintf(msg, sizeof(msg), "presentation source is not EGL back buffer (readFBO=%d drawFBO=%d)", readFbo, drawFbo);
-        SetLiveProbeFailure(msg, GL_NO_ERROR, EGL_SUCCESS); return false;
+        // GTA's RenderWare path may present through a game-owned offscreen FBO.
+        // The standalone probe below is specifically for EGL FBO 0, so this
+        // condition is NOT a renderer failure and must not be reported as one.
+        g_liveFrameProbeSkipped = true;
+        snprintf(g_liveFrameProbeDetails, sizeof(g_liveFrameProbeDetails),
+            "SKIPPED: presentation uses game-owned FBO (read=%d draw=%d); scene redirect is validated by its own FSR completion counters",
+            readFbo, drawFbo);
+        logger->Info("[AML FSR] Live-frame probe: %s", g_liveFrameProbeDetails);
+        return false;
     }
     if (samples != 0 || sampleBuffers != 0)
     {
