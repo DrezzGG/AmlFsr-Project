@@ -4169,10 +4169,10 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectRearmAttempts, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectRearmSuccess, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectRearmRejected, __ATOMIC_RELAXED));
-    fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\\n",
+    fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
         __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
-    fprintf(f,"EGL resume native-present guard: surface transitions=%u redirect attempts bypassed=%u successful native-present releases=%u pending=%s\\n",
+    fprintf(f,"EGL resume native-present guard: surface transitions=%u redirect attempts bypassed=%u successful native-present releases=%u pending=%s\n",
         __atomic_load_n(&g_sceneResumeNativeSurfaceTransitions, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneResumeNativePresentSkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneResumeNativePresentReleases, __ATOMIC_RELAXED),
