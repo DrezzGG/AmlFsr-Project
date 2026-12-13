@@ -528,7 +528,7 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
         if (!FSR_Initialize()) return false;
         if (!EnsureOutputTargets(outputWidth, outputHeight)) return false;
 
-        validationError[0] = '\\0';
+        validationError[0] = '\0';
         if (!ValidatePrograms(validationError, sizeof(validationError))) {
             char message[320] = {};
             snprintf(message, sizeof(message),
