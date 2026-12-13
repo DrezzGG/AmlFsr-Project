@@ -904,7 +904,8 @@ static const unsigned int kRenderQueueCommandEventCapacity=256;
 static RenderQueueCommandEvent g_renderQueueCommandEvents[kRenderQueueCommandEventCapacity]={};
 static volatile unsigned int g_renderQueueCommandEventReserved=0;
 static void RecordRenderQueueCommandEvent(unsigned int type, uintptr_t target, uintptr_t caller,
-    GLint beforeFbo, const GLint* beforeViewport, GLint afterFbo, const GLint* afterViewport)
+    GLint beforeFbo = -2, const GLint* beforeViewport = NULL,
+    GLint afterFbo = -2, const GLint* afterViewport = NULL)
 {
     if (!g_captureRenderDiagnostics) return;
     const unsigned int seq = __sync_fetch_and_add(&g_renderQueueCommandEventReserved, 1u);
