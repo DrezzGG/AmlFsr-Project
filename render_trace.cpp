@@ -338,6 +338,16 @@ static volatile unsigned int g_sceneRedirectActivated = 0;
 static volatile unsigned int g_sceneRedirectFsrCompleted = 0;
 static volatile unsigned int g_sceneRedirectFsrFailed = 0;
 static volatile unsigned int g_sceneRedirectLinearFallback = 0;
+// Last successful scene upscale target, correlated with the FBO still bound
+// at the next successful EGL present. Telemetry only; never changes routing.
+static volatile GLint g_sceneLastCompletedDestinationFbo = -1;
+static volatile GLuint g_sceneLastCompletedPrivateFbo = 0;
+static volatile int g_sceneLastCompletedWidth = 0;
+static volatile int g_sceneLastCompletedHeight = 0;
+static volatile int g_sceneLastCompletedLowWidth = 0;
+static volatile int g_sceneLastCompletedLowHeight = 0;
+static volatile int g_sceneLastCompletedFsrOk = 0;
+static volatile bool g_scenePresentCorrelationLogged = false;
 static volatile int g_sceneRedirectLastReason = kSceneRejectNone;
 static volatile GLint g_sceneRedirectLastDrawFbo = -1;
 static volatile GLint g_sceneRedirectLastReadFbo = -1;
@@ -651,6 +661,14 @@ static void EndSceneResolutionRedirect()
             g_sceneBlitFramebuffer ? "attempted" : "unavailable", FSR_GetLastError());
     }
 
+    __atomic_store_n(&g_sceneLastCompletedDestinationFbo, frame.drawFbo, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedPrivateFbo, g_sceneTargetFbo, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedWidth, frame.width, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedHeight, frame.height, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedLowWidth, frame.lowWidth, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedLowHeight, frame.lowHeight, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sceneLastCompletedFsrOk, fsrPresented ? 1 : 0, __ATOMIC_RELAXED);
+
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)frame.readFbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)frame.drawFbo);
     glViewport(frame.viewport[0], frame.viewport[1],
@@ -711,6 +729,27 @@ void EndSceneResolutionRedirectAtFrameBoundary()
 
 void SceneResolutionRedirectOnSuccessfulPresent()
 {
+    // Correlate the last FSR output target with the framebuffer that remains
+    // bound at the EGL present boundary. A mismatch identifies a later
+    // composition/copy stage; it is not itself a failure.
+    if (!g_scenePresentCorrelationLogged &&
+        __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED) > 0) {
+        GLint presentDrawFbo = -1, presentReadFbo = -1;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &presentDrawFbo);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &presentReadFbo);
+        const GLint sceneDestination = __atomic_load_n(&g_sceneLastCompletedDestinationFbo, __ATOMIC_RELAXED);
+        const GLuint privateTarget = __atomic_load_n(&g_sceneLastCompletedPrivateFbo, __ATOMIC_RELAXED);
+        logger->Info("[AML FSR] Scene-to-present correlation: scene destination FBO=%d private low-res FBO=%u FSR=%s size=%dx%d low=%dx%d | present-bound draw=%d read=%d | destination-matches-present=%s",
+            sceneDestination, privateTarget,
+            __atomic_load_n(&g_sceneLastCompletedFsrOk, __ATOMIC_RELAXED) ? "OK" : "FALLBACK",
+            __atomic_load_n(&g_sceneLastCompletedWidth, __ATOMIC_RELAXED),
+            __atomic_load_n(&g_sceneLastCompletedHeight, __ATOMIC_RELAXED),
+            __atomic_load_n(&g_sceneLastCompletedLowWidth, __ATOMIC_RELAXED),
+            __atomic_load_n(&g_sceneLastCompletedLowHeight, __ATOMIC_RELAXED),
+            presentDrawFbo, presentReadFbo,
+            sceneDestination == presentDrawFbo ? "YES" : "NO (later composition may exist)");
+        g_scenePresentCorrelationLogged = true;
+    }
     // Snapshot the just-presented frame for the next frame's gameplay gate.
     // This callback runs on the same GL/RenderQueue thread as the bind/draw hooks.
     g_lastPresentedDrawCalls = g_presentDrawCalls;
