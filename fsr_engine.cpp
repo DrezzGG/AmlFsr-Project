@@ -745,7 +745,7 @@ bool FSR_Process(GLuint sourceTexture, int sourceWidth, int sourceHeight,
     easuNs += easuSubmitNs; rcasNs += rcasSubmitNs;
     presentNs += presentSubmitNs; restoreTotalNs += restoreNs;
     ++frames;
-    if (frames >= 120) {
+    if (frames >= 30) {
         const double divisor = (double)frames * 1000000.0;
         logger->Info("[FSR PERF CPU-SUBMIT avg ms/frame] total=%.3f state-query/setup=%.3f EASU-submit=%.3f RCAS-submit=%.3f present-submit=%.3f restore=%.3f frames=%llu",
             (double)totalNs/divisor, (double)stateNs/divisor,
