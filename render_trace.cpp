@@ -430,6 +430,7 @@ static volatile unsigned int g_sceneRedirectRejects[kSceneRejectCount] = {};
 static volatile unsigned int g_sceneRedirectActivated = 0;
 static volatile unsigned int g_sceneRedirectFsrCompleted = 0;
 static volatile unsigned int g_sceneRedirectFsrFailed = 0;
+static volatile unsigned int g_sceneRedirectRenderQueueBoundaryFinalizations = 0;
 static volatile unsigned int g_sceneRedirectLinearFallback = 0;
 // Per-redirect draw telemetry: distinguish a live scene entering the private
 // FBO from a redirect that only captures a stale/empty target.
@@ -2960,10 +2961,45 @@ SDECL_HOOK(void, RqCommandTargetSelect, char** queueData)
     // Runs on the RenderQueue GL thread: capture actual state around native select.
     GLint beforeFbo = -1, afterFbo = -1;
     GLint beforeViewport[4] = {}, afterViewport[4] = {};
-    const bool hasContextBefore = eglGetCurrentContext() != EGL_NO_CONTEXT;
+    const EGLContext contextBefore = eglGetCurrentContext();
+    const bool hasContextBefore = contextBefore != EGL_NO_CONTEXT;
     if (hasContextBefore) {
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &beforeFbo);
         glGetIntegerv(GL_VIEWPORT, beforeViewport);
+    }
+
+    // Finalize the redirected scene on the GL consumer thread when RenderWare
+    // leaves the captured native back target. The producer-side RqRenderTargetSelect
+    // callback can run without an EGL context, and waiting for eglSwapBuffers is
+    // too late: the next compositor target may already sample the old scene texture.
+    const uintptr_t previousRenderQueueTarget = g_renderThreadTargetKnown
+        ? g_renderThreadCurrentRwTarget : 0;
+    const uintptr_t capturedSceneTarget = g_sceneFrame.capturedRwTarget;
+    const bool leavesCapturedSceneTarget =
+        hasContextBefore &&
+        g_sceneRedirectActive && g_sceneFrame.active &&
+        g_sceneFrame.drawFbo != 0 && capturedSceneTarget != 0 &&
+        previousRenderQueueTarget == capturedSceneTarget &&
+        (uintptr_t)target != capturedSceneTarget &&
+        contextBefore == g_sceneFrame.context;
+    if (leavesCapturedSceneTarget) {
+        const unsigned int completedBefore =
+            __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
+        const unsigned int failedBefore =
+            __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED);
+        EndSceneResolutionRedirect();
+        const unsigned int completedAfter =
+            __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
+        const unsigned int failedAfter =
+            __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED);
+        __sync_fetch_and_add(&g_sceneRedirectRenderQueueBoundaryFinalizations, 1u);
+        static bool loggedRenderQueueSceneBoundary = false;
+        if (!loggedRenderQueueSceneBoundary) {
+            logger->Info("[AML FSR] RenderQueue scene boundary finalized before native target switch: previous=%p next=%p FSR completed delta=%u failed delta=%u",
+                (void*)previousRenderQueueTarget, target,
+                completedAfter - completedBefore, failedAfter - failedBefore);
+            loggedRenderQueueSceneBoundary = true;
+        }
     }
 
     g_renderThreadCurrentRwTarget = (uintptr_t)target;
@@ -4635,6 +4671,8 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLinearFallback, __ATOMIC_RELAXED));
+    fprintf(f,"RenderQueue consumer-thread scene-boundary finalizations=%u\n",
+        __atomic_load_n(&g_sceneRedirectRenderQueueBoundaryFinalizations, __ATOMIC_RELAXED));
     fprintf(f,"Last redirected frame contents: private-target draws=%u vertices=%llu clears=%u draws-while-target-unbound=%u\n",
         __atomic_load_n(&g_sceneRedirectLastDrawCalls, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLastDrawVertices, __ATOMIC_RELAXED),
