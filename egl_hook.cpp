@@ -607,8 +607,12 @@ SDECL_HOOK(EGLBoolean, EglMakeCurrent,
     EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
 {
     EGLBoolean result = EglMakeCurrent(display, draw, read, context);
-    char threadName[16]={};prctl(PR_GET_NAME,threadName,0,0,0);
-    logger->Info("[AML FSR] EGL makeCurrent tid=%u thread=%s result=%s requestedContext=%p draw=%p read=%p currentContext=%p",(unsigned int)syscall(__NR_gettid),threadName,result==EGL_TRUE?"SUCCESS":"FAILED",(void*)context,(void*)draw,(void*)read,(void*)eglGetCurrentContext());
+    // eglMakeCurrent may be called repeatedly during GTA startup and gameplay.
+    // Avoid a syscall + thread-name lookup + disk-backed log write on every call.
+    // Successful context changes are logged below; retain explicit failure logs.
+    if (result != EGL_TRUE)
+        logger->Error("[AML FSR] eglMakeCurrent failed: requestedContext=%p draw=%p read=%p eglError=0x%X",
+            (void*)context, (void*)draw, (void*)read, (unsigned int)eglGetError());
     if (result == EGL_TRUE && g_pendingDestroyedContext != EGL_NO_CONTEXT &&
         context != g_pendingDestroyedContext)
     {
