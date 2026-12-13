@@ -19,7 +19,7 @@
 static unsigned long long GetMonotonicTimestampNs();
 
 static const bool kEnableSceneRedirectForDiagnosticBuild = true; // Gated experiment: redirect only the verified native backTarget.
-static const bool kEnableDefaultBackbufferRedirectFallback = false;
+static const bool kEnableDefaultBackbufferRedirectFallback = true; // Controlled experiment: guarded FBO-0 scene capture at the verified GTA callsite.
 
 #ifndef AML_FSR_BUILD_ID
 #define AML_FSR_BUILD_ID "UNKNOWN_BUILD"
@@ -1659,9 +1659,21 @@ SDECL_HOOK(void, GlBindFramebuffer, GLenum target, GLuint framebuffer)
         // The verified callsite is also used by the menu compositor. Only enter
         // FSR after the preceding presented frame contains substantial 3D
         // triangle work; menu and loading frames remain native-resolution.
+        // GTA SA on this device renders much of its 3D scene with
+        // GL_TRIANGLE_STRIP (and occasionally GL_TRIANGLE_FAN), not only
+        // GL_TRIANGLES. Count all triangle-family primitives or valid gameplay
+        // frames can be misclassified as menus and never reach the FSR path.
+        const unsigned int triangleFamilyDraws =
+            g_lastPresentedTriangleDrawCalls +
+            g_lastPresentedTriangleStripDrawCalls +
+            g_lastPresentedTriangleFanDrawCalls;
+        const unsigned long long triangleFamilyVertices =
+            g_lastPresentedTriangleVertices +
+            g_lastPresentedTriangleStripVertices +
+            g_lastPresentedTriangleFanVertices;
         const bool gameplayFrameReady =
-            g_lastPresentedTriangleDrawCalls >= 12 &&
-            g_lastPresentedTriangleVertices >= 1200;
+            triangleFamilyDraws >= 12 &&
+            triangleFamilyVertices >= 1200;
         if (!gameplayFrameReady) {
             __sync_fetch_and_add(&g_gameplayGateRejectedFrames, 1u);
         } else {
@@ -3233,13 +3245,22 @@ bool AppendRenderTraceDiagnostic()
     fprintf(f,"FSR preset: %s (%d)\n", GetFSRPresetName(GetFSRPreset()), GetFSRPreset());
     fprintf(f,"FSR render scale target: %d%%\n", GetFSRScalePercent());
     fprintf(f,"FSR RCAS sharpness: %d%%\n", GetFSRSharpnessPercent());
-    fprintf(f,"Scene redirect: %s (RenderWare target; present-boundary re-arm; native fallback)\n",
+    fprintf(f,"Scene redirect: %s (RenderWare target + guarded verified default-backbuffer fallback; present-boundary close)\n",
         kEnableSceneRedirectForDiagnosticBuild ? "ENABLED" : "DISABLED");
     fprintf(f,"[Gameplay Scene Complexity Gate]\n");
-    fprintf(f,"Rule: previous presented frame must have >=12 GL_TRIANGLES draws with >=1200 vertices\n");
-    fprintf(f,"Previous frame: drawCalls=%u triangleDrawCalls=%u triangleVertices=%llu eligibleFrames=%u rejectedFrames=%u\n",
+    const unsigned int snapshotTriangleFamilyDraws =
+        g_lastPresentedTriangleDrawCalls +
+        g_lastPresentedTriangleStripDrawCalls +
+        g_lastPresentedTriangleFanDrawCalls;
+    const unsigned long long snapshotTriangleFamilyVertices =
+        g_lastPresentedTriangleVertices +
+        g_lastPresentedTriangleStripVertices +
+        g_lastPresentedTriangleFanVertices;
+    fprintf(f,"Rule: previous presented frame must have >=12 triangle-family draws with >=1200 vertices (TRIANGLES + TRIANGLE_STRIP + TRIANGLE_FAN)\n");
+    fprintf(f,"Previous frame: drawCalls=%u TRIANGLES=%u/%llu triangleFamily=%u/%llu eligibleFrames=%u rejectedFrames=%u\n",
         g_lastPresentedDrawCalls, g_lastPresentedTriangleDrawCalls,
-        g_lastPresentedTriangleVertices,
+        g_lastPresentedTriangleVertices, snapshotTriangleFamilyDraws,
+        snapshotTriangleFamilyVertices,
         __atomic_load_n(&g_gameplayGateEligibleFrames, __ATOMIC_RELAXED),
         __atomic_load_n(&g_gameplayGateRejectedFrames, __ATOMIC_RELAXED));
     fprintf(f,"Primitive telemetry (not used to enable redirect): TRIANGLE_STRIP draws=%u vertices=%llu; TRIANGLE_FAN draws=%u vertices=%llu\n",
