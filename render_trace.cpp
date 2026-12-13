@@ -3853,6 +3853,8 @@ static void TryRearmSceneResolutionRedirectForNextFrame()
 {
     if (!kEnableSceneRedirectForDiagnosticBuild ||
         g_sceneRedirectActive || g_sceneRedirectConsumedForPresent)
+        return;
+
     // Re-evaluate the frame that was just presented. The initial backbuffer
     // bind gate alone is insufficient: blindly re-arming here can keep FSR
     // active through loading/menu/UI frames after gameplay has once begun.
@@ -3869,8 +3871,6 @@ static void TryRearmSceneResolutionRedirectForNextFrame()
         return;
     }
 
-    // submissions. Keep rearming while the same EGL context/surface, size and
-    // full-surface viewport remain valid; those checks below guard transitions.
     const EGLContext context = eglGetCurrentContext();
     if (context == EGL_NO_CONTEXT)
         return;
