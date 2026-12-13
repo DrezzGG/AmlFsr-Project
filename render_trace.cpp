@@ -940,16 +940,35 @@ void EndSceneResolutionRedirectAtFrameBoundary()
     EndSceneResolutionRedirect();
 }
 
+static volatile GLint g_scenePreSwapDrawFbo = -1;
+static volatile GLint g_scenePreSwapReadFbo = -1;
+static volatile bool g_scenePreSwapSnapshotValid = false;
+
+void SceneResolutionRedirectCapturePresentBoundary()
+{
+    // Capture before the real eglSwapBuffers call. Some EGL drivers reset the
+    // GL framebuffer bindings after a successful swap, so querying afterward
+    // can report FBO 0 even though the game presented FBO 89.
+    g_scenePreSwapSnapshotValid = false;
+    if (__atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED) == 0)
+        return;
+    GLint drawFbo = -1, readFbo = -1;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+    __atomic_store_n(&g_scenePreSwapDrawFbo, drawFbo, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_scenePreSwapReadFbo, readFbo, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_scenePreSwapSnapshotValid, true, __ATOMIC_RELEASE);
+}
+
 void SceneResolutionRedirectOnSuccessfulPresent()
 {
-    // Correlate the last FSR output target with the framebuffer that remains
-    // bound at the EGL present boundary. A mismatch identifies a later
-    // composition/copy stage; it is not itself a failure.
+    // Commit the pre-swap snapshot only after EGL confirms presentation. Do not
+    // query framebuffer bindings here: the driver may already have reset them.
     if (!g_scenePresentCorrelationLogged &&
-        __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED) > 0) {
-        GLint presentDrawFbo = -1, presentReadFbo = -1;
-        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &presentDrawFbo);
-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &presentReadFbo);
+        __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED) > 0 &&
+        __atomic_load_n(&g_scenePreSwapSnapshotValid, __ATOMIC_ACQUIRE)) {
+        const GLint presentDrawFbo = __atomic_load_n(&g_scenePreSwapDrawFbo, __ATOMIC_RELAXED);
+        const GLint presentReadFbo = __atomic_load_n(&g_scenePreSwapReadFbo, __ATOMIC_RELAXED);
         __atomic_store_n(&g_scenePresentDrawFbo, presentDrawFbo, __ATOMIC_RELAXED);
         __atomic_store_n(&g_scenePresentReadFbo, presentReadFbo, __ATOMIC_RELAXED);
         __atomic_store_n(&g_scenePresentSnapshotValid, true, __ATOMIC_RELEASE);
