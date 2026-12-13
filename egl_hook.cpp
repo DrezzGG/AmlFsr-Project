@@ -44,7 +44,7 @@ static void AppendRuntimeCapabilities(bool computeAttempted, bool computeReady, 
     char path[1200] = {};
     if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_PATH_ERROR: runtime capabilities"); return; }
     FILE* file = fopen(path, "a");
-    if (!file) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: %s errno=%d", path, errno); return; }
+    if (!file) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: %s errno=%d", path, errno); return false; }
 
     const char* shading = (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION);
     const char* extensions = (const char*)glGetString(GL_EXTENSIONS);
@@ -97,6 +97,8 @@ static bool g_renderTraceInstalled = false;
 static const unsigned int kRenderTraceCaptureFrames = 600;
 static unsigned int g_presentedFrames = 0;
 static bool g_traceSnapshotWritten = false;
+static int g_logSaveState = 0;
+static unsigned int g_logSaveProgress = 0;
 static bool g_fsrSelfTestDone = false;
 static bool g_fsrSelfTestPassed = false;
 static char g_fsrSelfTestDetails[256] = "NOT RUN";
@@ -175,10 +177,10 @@ static void DrawDiagnosticStatusOverlay(EGLDisplay display, EGLSurface surface)
         width <= 0 || height <= 0) return;
 
     char message[40] = {};
-    if (g_traceSnapshotWritten) {
-        snprintf(message, sizeof(message), "Log Sudah Selesai");
-    } else {
-        unsigned int percent = (g_presentedFrames * 100u) / kRenderTraceCaptureFrames;
+    if (g_logSaveState == 2) snprintf(message, sizeof(message), "Log Sudah Selesai");
+    else if (g_logSaveState == 3) snprintf(message, sizeof(message), "Log Gagal Disimpan");
+    else {
+        unsigned int percent = g_logSaveState == 1 ? g_logSaveProgress : (g_presentedFrames * 100u) / kRenderTraceCaptureFrames;
         if (percent > 99u) percent = 99u;
         snprintf(message, sizeof(message), "Loading Log %03u%%", percent);
     }
@@ -455,10 +457,10 @@ static bool RunLiveFrameProbe(EGLDisplay display, EGLSurface surface)
     logger->Info("[AML FSR] Live-frame probe: %s", g_liveFrameProbeDetails);
     return true;
 }
-static void AppendPresentationBoundaryDiagnostic()
+static bool AppendPresentationBoundaryDiagnostic()
 {
     char path[1200] = {};
-    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_PATH_ERROR: presentation boundary"); return; }
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_PATH_ERROR: presentation boundary"); return false; }
     FILE* file = fopen(path, "a");
     if (!file) { if (logger) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_OPEN_ERROR: %s errno=%d", path, errno); return; }
     fprintf(file, "\n[Presentation Boundary - before eglSwapBuffers]\n");
@@ -473,6 +475,7 @@ static void AppendPresentationBoundaryDiagnostic()
     fprintf(file, "GL error after read-only probe: 0x%X\n", (unsigned int)g_presentGlError);
     bool flushOk = fflush(file) == 0; int closeResult = fclose(file);
     if (logger && (!flushOk || closeResult != 0)) logger->Error("[AML FSR] DIAGNOSTIC_APPEND_WRITE_ERROR: presentation flush=%s close=%d errno=%d", flushOk ? "OK" : "FAILED", closeResult, errno);
+    return flushOk && closeResult == 0;
 }
 
 static void InstallGameGLTrace()
@@ -619,12 +622,12 @@ SDECL_HOOK(EGLBoolean, EglMakeCurrent,
     return result;
 }
 
-static void AppendRenderTraceProgressDiagnostic()
+static bool AppendRenderTraceProgressDiagnostic()
 {
     char path[1200] = {};
-    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) return;
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) return false;
     FILE* file = fopen(path, "a");
-    if (!file) return;
+    if (!file) return false;
     fprintf(file, "\n[FSR Render Trace Progress]\n");
     fprintf(file, "Successful eglSwapBuffers captured: %u\n", g_presentedFrames);
     fprintf(file, "Render trace hooks installed: %s\n", g_renderTraceInstalled ? "YES" : "NO");
@@ -634,6 +637,7 @@ static void AppendRenderTraceProgressDiagnostic()
     if (logger && (!flushOk || closeResult != 0))
         logger->Error("[AML FSR] Render trace progress write failed: flush=%s close=%d errno=%d",
             flushOk ? "OK" : "FAILED", closeResult, errno);
+    return flushOk && closeResult == 0;
 }
 
 SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
@@ -699,15 +703,55 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
         // The top-left overlay uses this same frame limit and therefore stays in sync.
         if (g_presentedFrames >= kRenderTraceCaptureFrames && !g_traceSnapshotWritten)
         {
-            AppendRenderTraceDiagnostic();
-            AppendPresentationBoundaryDiagnostic();
+            g_logSaveState = 1;
+            g_logSaveProgress = 10;
+            const bool traceOk = AppendRenderTraceDiagnostic();
+            g_logSaveProgress = 45;
+            const bool boundaryOk = AppendPresentationBoundaryDiagnostic();
             DisableRenderTraceCapture();
-            g_traceSnapshotWritten = true;
-            // Write progress AFTER the final snapshot and state transition. This avoids
-            // a stale "Final snapshot written: NO" line in an otherwise completed log.
-            AppendRenderTraceProgressDiagnostic();
-            logger->Info("[AML FSR] Gameplay-window render trace and pre-swap boundary snapshot written after %u successful presents",
-                g_presentedFrames);
+            g_traceSnapshotWritten = traceOk && boundaryOk;
+            g_logSaveProgress = 75;
+            const bool progressOk = AppendRenderTraceProgressDiagnostic();
+            bool markerOk = false;
+            char diagnosticPath[1200] = {};
+            if (traceOk && boundaryOk && progressOk &&
+                GetRendererFilePath("AmlFsr-Diagnostic.log", diagnosticPath, sizeof(diagnosticPath))) {
+                FILE* marker = fopen(diagnosticPath, "a");
+                if (marker) {
+                    const int markerWrite = fprintf(marker, "\n[DIAGNOSTIC_COMPLETE_V1]\n");
+                    const bool markerFlush = fflush(marker) == 0;
+                    const int markerClose = fclose(marker);
+                    if (markerWrite > 0 && markerFlush && markerClose == 0) {
+                        FILE* verify = fopen(diagnosticPath, "rb");
+                        if (verify) {
+                            if (fseek(verify, 0, SEEK_END) == 0) {
+                                const long end = ftell(verify);
+                                char tail[96] = {};
+                                const long offset = end > 80 ? end - 80 : 0;
+                                if (end >= 0 && fseek(verify, offset, SEEK_SET) == 0) {
+                                    const size_t got = fread(tail, 1, sizeof(tail) - 1, verify);
+                                    tail[got] = 0;
+                                    markerOk = strstr(tail, "[DIAGNOSTIC_COMPLETE_V1]") != NULL;
+                                }
+                            }
+                            fclose(verify);
+                        }
+                    }
+                }
+            }
+            if (traceOk && boundaryOk && progressOk && markerOk) {
+                g_logSaveProgress = 100;
+                g_logSaveState = 2;
+                g_traceSnapshotWritten = true;
+                logger->Info("[AML FSR] DIAGNOSTIC_INTEGRITY_OK: all sections flushed, closed and completion marker verified");
+            } else {
+                g_logSaveState = 3;
+                g_traceSnapshotWritten = false;
+                logger->Error("[AML FSR] DIAGNOSTIC_INTEGRITY_FAILED: trace=%s boundary=%s progress=%s marker=%s",
+                    traceOk ? "OK" : "FAIL", boundaryOk ? "OK" : "FAIL",
+                    progressOk ? "OK" : "FAIL", markerOk ? "OK" : "FAIL");
+            }
+            logger->Info("[AML FSR] Diagnostic finalization after %u successful presents", g_presentedFrames);
         }
     }
     return result;
