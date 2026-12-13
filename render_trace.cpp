@@ -215,6 +215,8 @@ static volatile unsigned int g_gameplayGateEligibleFrames = 0;
 static volatile unsigned int g_gameplayGateRejectedFrames = 0;
 static volatile unsigned int g_sceneRedirectPresentLimitSkips = 0;
 static volatile unsigned int g_sceneRedirectPresentResets = 0;
+// Counts default-target rebinds kept inside the same redirected frame.
+static volatile unsigned int g_sceneRedirectBackbufferRebinds = 0;
 static GLuint g_sceneTargetFbo = 0;
 static GLuint g_sceneTargetTexture = 0;
 static GLuint g_sceneTargetDepthStencil = 0;
@@ -1352,12 +1354,16 @@ SDECL_HOOK(void, GlBindFramebuffer, GLenum target, GLuint framebuffer)
     const bool affectsDraw = target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER;
     const bool affectsRead = target == GL_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER;
 
-    // A default-framebuffer bind is a real presentation boundary. Other
-    // temporary FBOs may be shadow/reflection/post-process targets, so leave
-    // the main scene redirect suspended rather than finalizing it prematurely.
-    if (g_sceneRedirectActive && affectsDraw && framebuffer == 0 &&
+    // GTA's RenderQueue issues more than one default-framebuffer bind inside
+    // a single presented frame. Ending here finalizes FSR before the scene's
+    // geometry commands are consumed, which can freeze the previous image.
+    // Keep remapping every bind of the original destination to the low-res
+    // scene target; EndSceneResolutionRedirectAtFrameBoundary() finalizes it
+    // once, immediately before eglSwapBuffers.
+    if (g_sceneRedirectActive && affectsDraw &&
+        framebuffer == (GLuint)g_sceneFrame.drawFbo &&
         eglGetCurrentContext() == g_sceneFrame.context) {
-        EndSceneResolutionRedirect();
+        __sync_fetch_and_add(&g_sceneRedirectBackbufferRebinds, 1u);
     }
 
     if (g_sceneRedirectActive) {
@@ -2645,6 +2651,8 @@ void AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLinearFallback, __ATOMIC_RELAXED));
     fprintf(f,"Present-scoped gate: skipped later redirects=%u successful-present resets=%u (maximum one successful redirect per present)\n",
+    fprintf(f,"Default-target rebinds kept inside active frame=%u (FSR closes only at successful present boundary)\\n",
+        __atomic_load_n(&g_sceneRedirectBackbufferRebinds, __ATOMIC_RELAXED));
         __atomic_load_n(&g_sceneRedirectPresentLimitSkips, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED));
     fprintf(f,"Rejected: draw=false=%u FSR-disabled=%u already-active=%u no-context=%u no-surface=%u surface-query=%u framebuffer-state=%u invalid-scale=%u FSR-init=%u target-allocation=%u\n",
