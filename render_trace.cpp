@@ -18,7 +18,7 @@
 
 static unsigned long long GetMonotonicTimestampNs();
 
-static const bool kEnableSceneRedirectForDiagnosticBuild = true; // Gated experiment: redirect only the verified native backTarget.
+static const bool kEnableSceneRedirectForDiagnosticBuild = false; // Stability rollback: preserve native scene output until redirected capture is proven complete.
 static const bool kEnableDefaultBackbufferRedirectFallback = true; // Controlled experiment: guarded FBO-0 scene capture at the verified GTA callsite.
 
 #ifndef AML_FSR_BUILD_ID
