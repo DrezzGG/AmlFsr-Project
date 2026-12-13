@@ -62,6 +62,7 @@ struct FramebufferInfo {
 
 static TextureInfo* FindTexture(GLuint id, bool create);
 static FramebufferInfo* FindFramebuffer(GLuint id, bool create);
+static void TryRearmSceneResolutionRedirectForNextFrame();
 
 static TextureInfo g_textures[1024] = {};
 static AttachmentInfo g_attachments[128] = {};
@@ -352,6 +353,9 @@ static volatile unsigned long long g_sceneRedirectTotalDrawVertices = 0;
 static volatile unsigned long long g_sceneRedirectTotalClearCalls = 0;
 static volatile unsigned int g_sceneRedirectMaxDrawCalls = 0;
 static volatile unsigned int g_sceneRedirectFramesWithDraws = 0;
+static volatile unsigned int g_sceneRedirectRearmAttempts = 0;
+static volatile unsigned int g_sceneRedirectRearmSuccess = 0;
+static volatile unsigned int g_sceneRedirectRearmRejected = 0;
 static volatile unsigned int g_sceneRedirectLastDrawCalls = 0;
 static volatile unsigned int g_sceneRedirectLastTargetUnboundDrawCalls = 0;
 static volatile unsigned int g_sceneRedirectLastClearCalls = 0;
@@ -825,6 +829,11 @@ void SceneResolutionRedirectOnSuccessfulPresent()
     g_presentTriangleFanVertices = 0;
     g_sceneRedirectConsumedForPresent = false;
     __sync_fetch_and_add(&g_sceneRedirectPresentResets, 1u);
+    // RenderWare keeps its native scene FBO bound across many presents and
+    // does not necessarily issue another glBindFramebuffer command. Re-arm
+    // the redirect here so every following frame is captured, not only frames
+    // where the game happens to rebind the target.
+    TryRearmSceneResolutionRedirectForNextFrame();
 }
 static GLuint g_lastDrawFbo = 0;
 static GLint g_lastDrawViewport[4] = {};
@@ -3164,6 +3173,46 @@ static RenderTargetInfo* FindRecordedRenderTarget(uintptr_t object)
             return &g_renderTargets[i];
     }
     return NULL;
+}
+
+static void TryRearmSceneResolutionRedirectForNextFrame()
+{
+    if (!kEnableSceneRedirectForDiagnosticBuild ||
+        g_sceneRedirectActive || g_sceneRedirectConsumedForPresent ||
+        !g_sceneCandidateRwTarget || !g_sceneCandidateFbo ||
+        g_sceneCandidateContext == EGL_NO_CONTEXT)
+        return;
+
+    const EGLContext context = eglGetCurrentContext();
+    if (context == EGL_NO_CONTEXT || context != g_sceneCandidateContext)
+        return;
+
+    // Only reuse the target while RenderQueue still owns the verified native
+    // backTarget. A stale candidate or a menu/composition FBO must stay native.
+    const uintptr_t selectedTarget = GetRenderTargetForCurrentGlThread();
+    const uintptr_t nativeBackTarget = ReadAltBackTargetGlobal();
+    if (!g_renderThreadTargetKnown ||
+        selectedTarget != g_sceneCandidateRwTarget ||
+        nativeBackTarget == 0 || selectedTarget != nativeBackTarget)
+        return;
+
+    RenderTargetInfo* targetInfo = FindRecordedRenderTarget(selectedTarget);
+    if (!targetInfo || targetInfo->width == 0 || targetInfo->height == 0)
+        return;
+
+    GLint drawFbo = -1;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+    if ((GLuint)drawFbo != g_sceneCandidateFbo)
+        return;
+
+    __sync_fetch_and_add(&g_sceneRedirectRearmAttempts, 1u);
+    if (BeginSceneResolutionRedirectForRenderTarget(GL_FRAMEBUFFER,
+            g_sceneCandidateFbo, (int)targetInfo->width,
+            (int)targetInfo->height)) {
+        __sync_fetch_and_add(&g_sceneRedirectRearmSuccess, 1u);
+    } else {
+        __sync_fetch_and_add(&g_sceneRedirectRearmRejected, 1u);
+    }
 }
 
 void RenderTraceOnSwapBegin(EGLDisplay display,EGLSurface surface){(void)display;if(!g_captureRenderDiagnostics)return;g_frameDrawSampleBudget=24;RenderEvent& e=g_renderEvents[g_renderEventHead];memset(&e,0,sizeof(e));e.frameEpoch=g_renderFrameEpoch;GetCurrentThreadName(e.threadName);e.eglContext=(uintptr_t)eglGetCurrentContext();e.eglSurface=(uintptr_t)surface;e.threadId=(unsigned int)syscall(__NR_gettid);e.timestampNs=GetMonotonicTimestampNs();e.fbo=g_currentDrawFbo;e.program=g_currentProgram;memcpy(e.viewport,g_currentViewport,sizeof(e.viewport));e.eventType=5;g_renderEventHead=(g_renderEventHead+1)%kRenderEventCapacity;++g_renderEventTotal;if(g_renderEventCount<kRenderEventCapacity)++g_renderEventCount;else ++g_renderEventOverwritten;}
