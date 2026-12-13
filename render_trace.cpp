@@ -434,6 +434,11 @@ static volatile unsigned int g_sceneRedirectRenderQueueTargetSwitches = 0;
 static volatile unsigned int g_sceneRedirectAltSwapFinalizeAttempts = 0;
 static volatile unsigned int g_sceneRedirectAltSwapFinalizeSuccesses = 0;
 static volatile unsigned int g_sceneRedirectAltSwapContextSkips = 0;
+static volatile unsigned int g_sceneRedirectConsumerTextureFinalizeAttempts = 0;
+static volatile unsigned int g_sceneRedirectConsumerTextureFinalizeSuccesses = 0;
+static volatile unsigned int g_sceneRedirectConsumerTextureFinalizeFsrCompleted = 0;
+static volatile unsigned int g_sceneRedirectConsumerTextureFinalizeFsrFailed = 0;
+static volatile GLuint g_sceneRedirectConsumerTextureLastId = 0;
 static volatile unsigned int g_sceneRedirectLinearFallback = 0;
 // Per-redirect draw telemetry: distinguish a live scene entering the private
 // FBO from a redirect that only captures a stale/empty target.
@@ -2676,45 +2681,47 @@ SDECL_HOOK(void, GlViewport, GLint x, GLint y, GLsizei width, GLsizei height)
 }
 SDECL_HOOK(void, GlActiveTexture, GLenum texture)
 {
-    if (!g_captureRenderDiagnostics) { GlActiveTexture(texture); return; }
     GlActiveTexture(texture);
+    // Lightweight texture-unit tracking remains enabled after the bounded
+    // diagnostic capture ends; the compositor-boundary FSR handoff depends on it.
     g_activeTextureUnit=texture;
+    if (!g_captureRenderDiagnostics) return;
     ++g_activeTextureCalls;
 }
 
 SDECL_HOOK(void, GlBindTexture, GLenum target, GLuint texture)
 {
-    if (!g_captureRenderDiagnostics) { GlBindTexture(target, texture); return; }
-    GlBindTexture(target,texture);
-    ++g_bindTextureCalls;
+    GlBindTexture(target, texture);
     if(target==GL_TEXTURE_2D && g_activeTextureUnit>=GL_TEXTURE0 &&
-       g_activeTextureUnit<GL_TEXTURE0+8) {
+       g_activeTextureUnit<GL_TEXTURE0+8)
         g_boundTexture2D[g_activeTextureUnit-GL_TEXTURE0]=texture;
+    if (!g_captureRenderDiagnostics) return;
+    ++g_bindTextureCalls;
+    if(target==GL_TEXTURE_2D && texture) {
         // GLES does not expose glGetTexLevelParameteriv in the NDK GLES API.
         // Dimensions are recorded by the glTexImage2D/glTexStorage2D hooks.
         // Textures first observed after allocation remain explicitly unresolved.
-        if(texture) {
-            TextureInfo* info=FindTexture(texture,true);
-            if(info && (info->width<=0 || info->height<=0)) {
-                ++g_textureMetadataQueries;
-                ++g_textureMetadataMisses;
-            }
+        TextureInfo* info=FindTexture(texture,true);
+        if(info && (info->width<=0 || info->height<=0)) {
+            ++g_textureMetadataQueries;
+            ++g_textureMetadataMisses;
         }
     }
 }
 
 SDECL_HOOK(void, GlDeleteTextures, GLsizei count, const GLuint* textures)
 {
-    if (!g_captureRenderDiagnostics) { GlDeleteTextures(count, textures); return; }
-    GlDeleteTextures(count,textures);
-    ++g_deleteTextureCalls;
+    GlDeleteTextures(count, textures);
     if(!textures || count<=0) return;
     for(GLsizei i=0;i<count;++i) {
         for(unsigned int unit=0;unit<8;++unit)
             if(g_boundTexture2D[unit]==textures[i]) g_boundTexture2D[unit]=0;
-        TextureInfo* info=FindTexture(textures[i],false);
-        if(info) info->used=false;
+        if (g_captureRenderDiagnostics) {
+            TextureInfo* info=FindTexture(textures[i],false);
+            if(info) info->used=false;
+        }
     }
+    if (g_captureRenderDiagnostics) ++g_deleteTextureCalls;
 }
 
 SDECL_HOOK(void, GlClear, GLbitfield mask)
@@ -2757,8 +2764,91 @@ SDECL_HOOK(void, GlUseProgram, GLuint program)
     g_currentProgram=program;
 }
 
+// Finalize the scene immediately before the first GL draw that samples
+// the original RenderWare color attachment. The device trace showed GTA's
+// compositor sampling that texture on the default framebuffer before
+// eglSwapBuffers, while the old FSR finalization ran only at eglSwapBuffers.
+// Keep the compositor draw's live GL target/state intact across the FSR pass.
+static void FinalizeSceneRedirectBeforeDestinationTextureSample()
+{
+    if (g_sceneInternalGl || !g_sceneRedirectActive || !g_sceneFrame.active)
+        return;
+    if (eglGetCurrentContext() != g_sceneFrame.context)
+        return;
+    if (!g_sceneFrame.capturedColorAttachmentValid ||
+        g_sceneFrame.capturedColorObjectType != GL_TEXTURE ||
+        !g_sceneFrame.capturedColorObject)
+        return;
+
+    const GLuint destinationTexture = g_sceneFrame.capturedColorObject;
+    bool destinationTextureSampled = false;
+    for (unsigned int unit = 0; unit < 8; ++unit) {
+        if (__atomic_load_n(&g_boundTexture2D[unit], __ATOMIC_RELAXED) ==
+            destinationTexture) {
+            destinationTextureSampled = true;
+            break;
+        }
+    }
+    if (!destinationTextureSampled)
+        return;
+
+    // EndSceneResolutionRedirect restores the framebuffer captured when the
+    // scene began (usually the scene FBO). The current draw may already target
+    // the EGL compositor/default framebuffer, so preserve and restore its
+    // actual state around the FSR handoff before allowing this draw to proceed.
+    GLint previousDrawFbo = 0, previousReadFbo = 0;
+    GLint previousViewport[4] = {}, previousScissor[4] = {};
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFbo);
+    glGetIntegerv(GL_VIEWPORT, previousViewport);
+    glGetIntegerv(GL_SCISSOR_BOX, previousScissor);
+    const GLboolean previousScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+
+    const unsigned int completedBefore =
+        __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
+    const unsigned int failedBefore =
+        __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED);
+    __sync_fetch_and_add(&g_sceneRedirectConsumerTextureFinalizeAttempts, 1u);
+    __atomic_store_n(&g_sceneRedirectConsumerTextureLastId,
+        destinationTexture, __ATOMIC_RELAXED);
+
+    EndSceneResolutionRedirect();
+
+    const unsigned int completedAfter =
+        __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
+    const unsigned int failedAfter =
+        __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED);
+    if (completedAfter > completedBefore)
+        __sync_fetch_and_add(&g_sceneRedirectConsumerTextureFinalizeFsrCompleted, 1u);
+    if (failedAfter > failedBefore)
+        __sync_fetch_and_add(&g_sceneRedirectConsumerTextureFinalizeFsrFailed, 1u);
+
+    // Restore the target that the compositor draw was already configured to use.
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previousReadFbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previousDrawFbo);
+    glViewport(previousViewport[0], previousViewport[1],
+        previousViewport[2], previousViewport[3]);
+    glScissor(previousScissor[0], previousScissor[1],
+        previousScissor[2], previousScissor[3]);
+    if (previousScissorEnabled) glEnable(GL_SCISSOR_TEST);
+    else glDisable(GL_SCISSOR_TEST);
+
+    if (!g_sceneFrame.active) {
+        __sync_fetch_and_add(&g_sceneRedirectConsumerTextureFinalizeSuccesses, 1u);
+        static bool loggedConsumerTextureFinalize = false;
+        if (!loggedConsumerTextureFinalize && logger) {
+            logger->Info("[AML FSR] RenderQueue compositor texture boundary: finalized scene before sampling destination color texture=%u; FSR completed delta=%u failed delta=%u; restored draw/read FBO=%d/%d",
+                destinationTexture, completedAfter - completedBefore,
+                failedAfter - failedBefore, previousDrawFbo, previousReadFbo);
+            loggedConsumerTextureFinalize = true;
+        }
+    }
+}
+
 SDECL_HOOK(void, GlDrawArrays, GLenum mode, GLint first, GLsizei count)
 {
+    if (!g_sceneInternalGl)
+        FinalizeSceneRedirectBeforeDestinationTextureSample();
     if (g_sceneInternalGl) { GlDrawArrays(mode, first, count); return; }
     if (g_sceneRedirectActive) {
         if (g_sceneRedirectTargetBound) {
@@ -2790,6 +2880,8 @@ SDECL_HOOK(void, GlDrawArrays, GLenum mode, GLint first, GLsizei count)
 }
 SDECL_HOOK(void, GlDrawElements, GLenum mode, GLsizei count, GLenum type, const void* indices)
 {
+    if (!g_sceneInternalGl)
+        FinalizeSceneRedirectBeforeDestinationTextureSample();
     if (g_sceneInternalGl) { GlDrawElements(mode, count, type, indices); return; }
     if (g_sceneRedirectActive) {
         if (g_sceneRedirectTargetBound) {
@@ -4700,6 +4792,12 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneRedirectAltSwapFinalizeAttempts, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectAltSwapFinalizeSuccesses, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectAltSwapContextSkips, __ATOMIC_RELAXED));
+    fprintf(f,"RenderQueue GL-draw destination-texture finalization attempts=%u finalized=%u FSR-success=%u FSR-failed=%u last-texture=%u\n",
+        __atomic_load_n(&g_sceneRedirectConsumerTextureFinalizeAttempts, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectConsumerTextureFinalizeSuccesses, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectConsumerTextureFinalizeFsrCompleted, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectConsumerTextureFinalizeFsrFailed, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_sceneRedirectConsumerTextureLastId, __ATOMIC_RELAXED));
     fprintf(f,"Last redirected frame contents: private-target draws=%u vertices=%llu clears=%u draws-while-target-unbound=%u\n",
         __atomic_load_n(&g_sceneRedirectLastDrawCalls, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneRedirectLastDrawVertices, __ATOMIC_RELAXED),
