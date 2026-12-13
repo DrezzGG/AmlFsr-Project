@@ -84,6 +84,129 @@ static GLint g_presentBlueBits = -1, g_presentAlphaBits = -1;
 static GLint g_presentDepthBits = -1, g_presentStencilBits = -1;
 static GLenum g_presentGlError = GL_NO_ERROR;
 
+
+// Draw a persistent diagnostic label directly onto the presented game frame.
+// Uses scissored color clears, so it does not depend on GTA HUD symbols/fonts.
+static unsigned char DiagnosticGlyphRow(char c, int row)
+{
+    static const unsigned char glyphs[][7] = {
+        {14,17,17,31,17,17,17}, // a
+        {30,17,17,17,17,17,30}, // d
+        {31,16,16,30,16,16,31}, // e
+        {14,17,16,23,17,17,14}, // g
+        {17,17,17,31,17,17,17}, // h
+        {4,4,4,4,4,4,4},        // i
+        {16,16,16,16,16,16,31},// l
+        {17,25,21,19,17,17,17},// n
+        {14,17,17,17,17,17,14},// o
+        {15,16,16,14,1,1,30},  // s
+        {17,17,17,17,17,17,14},// u
+        {14,17,19,21,25,17,14},// 0
+        {4,12,4,4,4,4,14},     // 1
+        {14,17,1,2,4,8,31},    // 2
+        {30,1,1,14,1,1,30},    // 3
+        {2,6,10,18,31,2,2},    // 4
+        {31,16,16,30,1,1,30},  // 5
+        {14,16,16,30,17,17,14},// 6
+        {31,1,2,4,8,8,8},      // 7
+        {14,17,17,14,17,17,14},// 8
+        {14,17,17,15,1,1,14},  // 9
+        {25,25,2,4,8,19,19},   // %
+        {0,0,0,0,0,0,0}        // space
+    };
+    int index = -1;
+    switch (c) {
+        case 'a': case 'A': index=0; break;
+        case 'd': case 'D': index=1; break;
+        case 'e': case 'E': index=2; break;
+        case 'g': case 'G': index=3; break;
+        case 'h': case 'H': index=4; break;
+        case 'i': case 'I': index=5; break;
+        case 'l': case 'L': index=6; break;
+        case 'n': case 'N': index=7; break;
+        case 'o': case 'O': index=8; break;
+        case 's': case 'S': index=9; break;
+        case 'u': case 'U': index=10; break;
+        case '0': index=11; break; case '1': index=12; break;
+        case '2': index=13; break; case '3': index=14; break;
+        case '4': index=15; break; case '5': index=16; break;
+        case '6': index=17; break; case '7': index=18; break;
+        case '8': index=19; break; case '9': index=20; break;
+        case '%': index=21; break; case ' ': index=22; break;
+        default: return 0;
+    }
+    return (index >= 0 && row >= 0 && row < 7) ? glyphs[index][row] : 0;
+}
+
+static void DrawDiagnosticStatusOverlay(EGLDisplay display, EGLSurface surface)
+{
+    if (!g_renderTraceInstalled) return;
+
+    EGLint width = 0, height = 0;
+    if (!eglQuerySurface(display, surface, EGL_WIDTH, &width) ||
+        !eglQuerySurface(display, surface, EGL_HEIGHT, &height) ||
+        width <= 0 || height <= 0) return;
+
+    char message[40] = {};
+    if (g_traceSnapshotWritten) {
+        snprintf(message, sizeof(message), "Log Sudah Selesai");
+    } else {
+        unsigned int percent = (g_presentedFrames * 100u) / kRenderTraceCaptureFrames;
+        if (percent > 99u) percent = 99u;
+        snprintf(message, sizeof(message), "Loading Log %03u%%", percent);
+    }
+
+    const int scale = 3;
+    const int charAdvance = 6 * scale;
+    const int textWidth = (int)strlen(message) * charAdvance - scale;
+    const int textHeight = 7 * scale;
+    const int pad = 6;
+    const int left = 12;
+    const int top = 12;
+    const int boxWidth = textWidth + pad * 2;
+    const int boxHeight = textHeight + pad * 2;
+    if (left + boxWidth >= width || top + boxHeight >= height) return;
+
+    GLint oldFbo = 0, oldScissor[4] = {}, oldClearColorMask[4] = {};
+    GLfloat oldClearColor[4] = {};
+    const GLboolean oldScissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldFbo);
+    glGetIntegerv(GL_SCISSOR_BOX, oldScissor);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, oldClearColor);
+    glGetBooleanv(GL_COLOR_WRITEMASK, (GLboolean*)oldClearColorMask);
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glEnable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    // Dark backing plate.
+    glScissor(left, height - top - boxHeight, boxWidth, boxHeight);
+    glClearColor(0.02f, 0.02f, 0.02f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // White 5x7 bitmap glyphs.
+    glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+    for (size_t i = 0; message[i]; ++i) {
+        for (int row = 0; row < 7; ++row) {
+            const unsigned char bits = DiagnosticGlyphRow(message[i], row);
+            for (int col = 0; col < 5; ++col) {
+                if ((bits & (1u << (4 - col))) == 0) continue;
+                const int x = left + pad + (int)i * charAdvance + col * scale;
+                const int yTop = top + pad + row * scale;
+                glScissor(x, height - yTop - scale, scale, scale);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+        }
+    }
+
+    glColorMask(oldClearColorMask[0], oldClearColorMask[1],
+                oldClearColorMask[2], oldClearColorMask[3]);
+    glClearColor(oldClearColor[0], oldClearColor[1], oldClearColor[2], oldClearColor[3]);
+    glScissor(oldScissor[0], oldScissor[1], oldScissor[2], oldScissor[3]);
+    if (!oldScissorEnabled) glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)oldFbo);
+}
+
 static void CapturePresentationBoundary(EGLDisplay display, EGLSurface surface)
 {
     // Read-only snapshot immediately before eglSwapBuffers. This does not bind,
@@ -328,7 +451,6 @@ static void InstallGameGLTrace()
     InstallRenderTraceHooks(glHandle);
     void* gameHandle = aml->GetLibHandle("libGTASA.so");
     InstallRenderWareTraceHooks(gameHandle);
-    SetRenderTraceStatus(1);
     g_renderTraceInstalled = true;
     logger->Info("[AML FSR] Passive GL texture/FBO trace hooks installed");
 }
@@ -530,6 +652,7 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     }
 
     if(captureBoundary)RenderTraceOnSwapBegin(display,surface);
+    DrawDiagnosticStatusOverlay(display, surface);
     EGLBoolean result = EglSwapBuffers(display, surface);
     if (result == EGL_TRUE) SceneResolutionRedirectOnSuccessfulPresent();
     if(captureBoundary)RenderTraceOnSwapEnd(result==EGL_TRUE);
@@ -547,7 +670,6 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
             AppendPresentationBoundaryDiagnostic();
             DisableRenderTraceCapture();
             g_traceSnapshotWritten = true;
-            SetRenderTraceStatus(2);
             logger->Info("[AML FSR] Gameplay-window render trace and pre-swap boundary snapshot written after %u successful presents",
                 g_presentedFrames);
         }
