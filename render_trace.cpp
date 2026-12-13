@@ -202,6 +202,17 @@ static thread_local bool g_sceneInternalGl = false;
 // commands in the same present remain native so UI/loading passes are not
 // repeatedly downscaled or sent through EASU+RCAS.
 static thread_local bool g_sceneRedirectConsumedForPresent = false;
+// Classify the previously completed frame before allowing the default-backbuffer
+// fallback. Menu/loading frames in the device trace contain only small UI quads;
+// real gameplay must show sustained triangle geometry before FSR is enabled.
+static thread_local unsigned int g_presentDrawCalls = 0;
+static thread_local unsigned int g_presentTriangleDrawCalls = 0;
+static thread_local unsigned long long g_presentTriangleVertices = 0;
+static thread_local unsigned int g_lastPresentedDrawCalls = 0;
+static thread_local unsigned int g_lastPresentedTriangleDrawCalls = 0;
+static thread_local unsigned long long g_lastPresentedTriangleVertices = 0;
+static volatile unsigned int g_gameplayGateEligibleFrames = 0;
+static volatile unsigned int g_gameplayGateRejectedFrames = 0;
 static volatile unsigned int g_sceneRedirectPresentLimitSkips = 0;
 static volatile unsigned int g_sceneRedirectPresentResets = 0;
 static GLuint g_sceneTargetFbo = 0;
@@ -656,6 +667,14 @@ void EndSceneResolutionRedirectAtFrameBoundary()
 
 void SceneResolutionRedirectOnSuccessfulPresent()
 {
+    // Snapshot the just-presented frame for the next frame's gameplay gate.
+    // This callback runs on the same GL/RenderQueue thread as the bind/draw hooks.
+    g_lastPresentedDrawCalls = g_presentDrawCalls;
+    g_lastPresentedTriangleDrawCalls = g_presentTriangleDrawCalls;
+    g_lastPresentedTriangleVertices = g_presentTriangleVertices;
+    g_presentDrawCalls = 0;
+    g_presentTriangleDrawCalls = 0;
+    g_presentTriangleVertices = 0;
     g_sceneRedirectConsumedForPresent = false;
     __sync_fetch_and_add(&g_sceneRedirectPresentResets, 1u);
 }
@@ -1368,7 +1387,20 @@ SDECL_HOOK(void, GlBindFramebuffer, GLenum target, GLuint framebuffer)
     // a guarded fallback. Begin performs EGL, viewport, sample and FBO checks.
     if (!g_sceneRedirectActive && affectsDraw && target == GL_FRAMEBUFFER &&
         framebuffer == 0 && IsKnownGameBackbufferBindCallsite(caller)) {
-        if (g_sceneRedirectConsumedForPresent) {
+        // The verified callsite is also used by the menu compositor. Only enter
+        // FSR after the preceding presented frame contains substantial 3D
+        // triangle work; menu and loading frames remain native-resolution.
+        const bool gameplayFrameReady =
+            g_lastPresentedTriangleDrawCalls >= 12 &&
+            g_lastPresentedTriangleVertices >= 1200;
+        if (!gameplayFrameReady) {
+            __sync_fetch_and_add(&g_gameplayGateRejectedFrames, 1u);
+        } else {
+            __sync_fetch_and_add(&g_gameplayGateEligibleFrames, 1u);
+        }
+        if (!gameplayFrameReady) {
+            // Intentionally retain the native back buffer for UI/loading.
+        } else if (g_sceneRedirectConsumedForPresent) {
             // A second null-target selection closes the first capture above.
             // Keep the remainder of this present on the native back buffer.
             __sync_fetch_and_add(&g_sceneRedirectPresentLimitSkips, 1u);
@@ -1655,6 +1687,11 @@ SDECL_HOOK(void, GlUseProgram, GLuint program)
 SDECL_HOOK(void, GlDrawArrays, GLenum mode, GLint first, GLsizei count)
 {
     if (g_sceneInternalGl) { GlDrawArrays(mode, first, count); return; }
+    ++g_presentDrawCalls;
+    if (mode == GL_TRIANGLES && count >= 24) {
+        ++g_presentTriangleDrawCalls;
+        g_presentTriangleVertices += (unsigned int)count;
+    }
     if (!g_captureRenderDiagnostics) { GlDrawArrays(mode, first, count); return; }
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     GlDrawArrays(mode, first, count);
@@ -1666,6 +1703,11 @@ SDECL_HOOK(void, GlDrawArrays, GLenum mode, GLint first, GLsizei count)
 SDECL_HOOK(void, GlDrawElements, GLenum mode, GLsizei count, GLenum type, const void* indices)
 {
     if (g_sceneInternalGl) { GlDrawElements(mode, count, type, indices); return; }
+    ++g_presentDrawCalls;
+    if (mode == GL_TRIANGLES && count >= 24) {
+        ++g_presentTriangleDrawCalls;
+        g_presentTriangleVertices += (unsigned int)count;
+    }
     if (!g_captureRenderDiagnostics) { GlDrawElements(mode, count, type, indices); return; }
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     GlDrawElements(mode, count, type, indices);
@@ -2542,6 +2584,13 @@ void AppendRenderTraceDiagnostic()
     fprintf(f,"FSR render scale target: %d%%\n", GetFSRScalePercent());
     fprintf(f,"FSR RCAS sharpness: %d%%\n", GetFSRSharpnessPercent());
     fprintf(f,"Scene redirect: ENABLED (validated RenderWare target + verified GTA backbuffer callsite; native fallback)\n");
+    fprintf(f,"[Gameplay Scene Complexity Gate]\n");
+    fprintf(f,"Rule: previous presented frame must have >=12 GL_TRIANGLES draws with >=1200 vertices\n");
+    fprintf(f,"Previous frame: drawCalls=%u triangleDrawCalls=%u triangleVertices=%llu eligibleFrames=%u rejectedFrames=%u\n",
+        g_lastPresentedDrawCalls, g_lastPresentedTriangleDrawCalls,
+        g_lastPresentedTriangleVertices,
+        __atomic_load_n(&g_gameplayGateEligibleFrames, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_gameplayGateRejectedFrames, __ATOMIC_RELAXED));
     fprintf(f,"[Verified Default Backbuffer Redirect Trigger]\n");
     fprintf(f,"callsite=libGTASA.so+0x1D0FAF checks=%u matches=%u begin-attempts=%u begin-success=%u rejected=%u\n",
         __atomic_load_n(&g_defaultBackbufferBindChecks, __ATOMIC_RELAXED),
