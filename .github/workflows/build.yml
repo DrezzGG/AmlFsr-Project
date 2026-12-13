@@ -1,4 +1,4 @@
-name: Build AML FSR
+name: Build AML rendering engines
 
 on:
   workflow_dispatch:
@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - 'diagnostic/**'
+      - 'gsr/**'
 
 permissions:
   contents: read
@@ -45,6 +46,11 @@ jobs:
           test -f mod/logger.cpp
           test -f fsr_engine.cpp
           test -f fsr_engine.h
+          test -f gsr_engine.cpp
+          test -f gsr_engine.h
+          test -f gsr/sgsr1/sgsr1_shader_mobile.frag
+          test -f gsr/sgsr1/LICENSE
+          test -f tools/embed_gsr.py
           test -f tools/embed_fsr.py
           test -f third_party/amd_fsr/ffx_a.h
           test -f third_party/amd_fsr/ffx_fsr1.h
@@ -54,6 +60,11 @@ jobs:
         run: |
           python3 tools/embed_fsr.py
           test -s fsr_shaders_embedded.h
+
+      - name: Generate embedded SGSR1 fragment shader
+        run: |
+          python3 tools/embed_gsr.py
+          test -s gsr_shader_embedded.h
 
       - name: Build libraries
         run: |
@@ -75,5 +86,5 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AML-FSR-ARM32
+          name: AML-GSR-FSR-MIGRATION-ARM32
           path: output/
