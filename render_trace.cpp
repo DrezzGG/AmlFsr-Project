@@ -1181,14 +1181,139 @@ static volatile GLint g_scenePreSwapDrawFbo = -1;
 static volatile GLint g_scenePreSwapReadFbo = -1;
 static volatile bool g_scenePreSwapSnapshotValid = false;
 
+static unsigned int g_sceneSignatureLastFsrCompleted = 0;
+
+static bool ReadSceneFramebufferSignature(GLuint framebuffer, int width, int height,
+    uint32_t* signature, GLenum* framebufferStatus, GLenum* readError)
+{
+    if (!signature || !framebufferStatus || !readError || width < 16 || height < 16)
+        return false;
+
+    GLint oldReadFbo = 0;
+    GLint oldPackAlignment = 4;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldReadFbo);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &oldPackAlignment);
+
+    const bool previousInternalState = g_sceneInternalGl;
+    g_sceneInternalGl = true;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+    *framebufferStatus = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+
+    uint8_t pixels[4][8 * 8 * 4] = {};
+    bool readOk = *framebufferStatus == GL_FRAMEBUFFER_COMPLETE;
+    if (readOk) {
+        const GLint xs[4] = {
+            width / 4 - 4, (width * 3) / 4 - 4,
+            width / 4 - 4, (width * 3) / 4 - 4
+        };
+        const GLint ys[4] = {
+            height / 4 - 4, height / 4 - 4,
+            (height * 3) / 4 - 4, (height * 3) / 4 - 4
+        };
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        for (unsigned int i = 0; i < 4; ++i) {
+            glReadPixels(xs[i], ys[i], 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, pixels[i]);
+        }
+        *readError = glGetError();
+        readOk = *readError == GL_NO_ERROR;
+    } else {
+        *readError = glGetError();
+    }
+
+    glPixelStorei(GL_PACK_ALIGNMENT, oldPackAlignment);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldReadFbo);
+    g_sceneInternalGl = previousInternalState;
+
+    if (!readOk) return false;
+    uint32_t hash = 2166136261u;
+    for (unsigned int patch = 0; patch < 4; ++patch) {
+        for (unsigned int i = 0; i < sizeof(pixels[patch]); ++i) {
+            hash ^= pixels[patch][i];
+            hash *= 16777619u;
+        }
+    }
+    *signature = hash;
+    return true;
+}
+
+static void CaptureScenePresentationSignatures(unsigned int completedFrames)
+{
+    // Four sparse samples are enough to compare the private scene source,
+    // RenderWare destination, and actual EGL backbuffer without reading pixels
+    // continuously during gameplay.
+    if (completedFrames != 1 && completedFrames != 4 &&
+        completedFrames != 7 && completedFrames != 10)
+        return;
+    if (completedFrames == g_sceneSignatureLastFsrCompleted)
+        return;
+    g_sceneSignatureLastFsrCompleted = completedFrames;
+
+    const GLint destinationFbo = __atomic_load_n(
+        &g_sceneLastCompletedDestinationFbo, __ATOMIC_RELAXED);
+    const int outputWidth = g_sceneTargetWidth;
+    const int outputHeight = g_sceneTargetHeight;
+    const int sourceWidth = g_sceneTargetLowWidth;
+    const int sourceHeight = g_sceneTargetLowHeight;
+
+    EGLDisplay display = eglGetCurrentDisplay();
+    EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+    EGLint surfaceWidth = 0, surfaceHeight = 0;
+    const bool surfaceValid = display != EGL_NO_DISPLAY &&
+        surface != EGL_NO_SURFACE &&
+        eglQuerySurface(display, surface, EGL_WIDTH, &surfaceWidth) &&
+        eglQuerySurface(display, surface, EGL_HEIGHT, &surfaceHeight) &&
+        surfaceWidth > 0 && surfaceHeight > 0;
+
+    uint32_t sourceHash = 0, destinationHash = 0, backbufferHash = 0;
+    GLenum sourceStatus = GL_FRAMEBUFFER_UNSUPPORTED;
+    GLenum destinationStatus = GL_FRAMEBUFFER_UNSUPPORTED;
+    GLenum backbufferStatus = GL_FRAMEBUFFER_UNSUPPORTED;
+    GLenum sourceError = GL_NO_ERROR, destinationError = GL_NO_ERROR;
+    GLenum backbufferError = GL_NO_ERROR;
+
+    const bool sourceOk = ReadSceneFramebufferSignature(g_sceneTargetFbo,
+        sourceWidth, sourceHeight, &sourceHash, &sourceStatus, &sourceError);
+    const bool destinationOk = ReadSceneFramebufferSignature(
+        (GLuint)destinationFbo, outputWidth, outputHeight,
+        &destinationHash, &destinationStatus, &destinationError);
+    const bool backbufferOk = surfaceValid && ReadSceneFramebufferSignature(
+        0, (int)surfaceWidth, (int)surfaceHeight,
+        &backbufferHash, &backbufferStatus, &backbufferError);
+
+    char path[1200] = {};
+    if (!GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path)))
+        return;
+    FILE* file = fopen(path, "a");
+    if (!file) return;
+    fprintf(file, "\n[FSR Presentation Pixel Signature]\n");
+    fprintf(file, "FSR completed frame=%u destinationFBO=%d privateFBO=%u sceneSize=%dx%d sourceSize=%dx%d\n",
+        completedFrames, destinationFbo, g_sceneTargetFbo,
+        outputWidth, outputHeight, sourceWidth, sourceHeight);
+    fprintf(file, "Private scene source: %s status=0x%X error=0x%X hash=0x%08X\n",
+        sourceOk ? "READ_OK" : "READ_FAILED", (unsigned int)sourceStatus,
+        (unsigned int)sourceError, (unsigned int)sourceHash);
+    fprintf(file, "RenderWare destination: %s status=0x%X error=0x%X hash=0x%08X\n",
+        destinationOk ? "READ_OK" : "READ_FAILED", (unsigned int)destinationStatus,
+        (unsigned int)destinationError, (unsigned int)destinationHash);
+    fprintf(file, "EGL backbuffer FBO0: %s status=0x%X error=0x%X hash=0x%08X surface=%dx%d\n",
+        backbufferOk ? "READ_OK" : (surfaceValid ? "READ_FAILED" : "NO_SURFACE"),
+        (unsigned int)backbufferStatus, (unsigned int)backbufferError,
+        (unsigned int)backbufferHash, (int)surfaceWidth, (int)surfaceHeight);
+    fflush(file);
+    fclose(file);
+}
+
 void SceneResolutionRedirectCapturePresentBoundary()
 {
     // Capture before the real eglSwapBuffers call. Some EGL drivers reset the
     // GL framebuffer bindings after a successful swap, so querying afterward
     // can report FBO 0 even though the game presented FBO 89.
     g_scenePreSwapSnapshotValid = false;
-    if (__atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED) == 0)
+    const unsigned int completedFrames =
+        __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED);
+    if (completedFrames == 0)
         return;
+    CaptureScenePresentationSignatures(completedFrames);
     GLint drawFbo = -1, readFbo = -1;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
