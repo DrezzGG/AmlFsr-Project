@@ -834,6 +834,10 @@ static volatile unsigned int g_rqDrawNonIndexedCommandCalls = 0;
 static volatile unsigned int g_rqDrawIndexedLastTid = 0, g_rqDrawNonIndexedLastTid = 0;
 static volatile unsigned int g_rqDrawIndexedLastEpoch = 0, g_rqDrawNonIndexedLastEpoch = 0;
 static volatile unsigned int g_rqDrawIndexedPayload[4] = {}, g_rqDrawNonIndexedPayload[4] = {};
+static volatile GLint g_rqDrawIndexedFbo = 0, g_rqDrawNonIndexedFbo = 0;
+static volatile GLint g_rqDrawIndexedViewport[4] = {}, g_rqDrawNonIndexedViewport[4] = {};
+static volatile GLint g_rqDrawIndexedProgram = 0, g_rqDrawNonIndexedProgram = 0;
+static volatile uintptr_t g_rqDrawIndexedRwTarget = 0, g_rqDrawNonIndexedRwTarget = 0;
 static volatile uintptr_t g_rqDrawIndexedLastCaller = 0, g_rqDrawNonIndexedLastCaller = 0;
 static uintptr_t g_rqDrawIndexedSymbolAddress = 0, g_rqDrawNonIndexedSymbolAddress = 0;
 static bool g_rqDrawIndexedHookAttempted = false, g_rqDrawIndexedHookInstalled = false;
@@ -1819,7 +1823,9 @@ static void SaveRenderTargetSelectContextEvent(uintptr_t selectedTarget,
 
 static void CaptureRenderQueueDrawPayload(char** queueData, volatile unsigned int* payload,
     volatile unsigned int* calls, volatile unsigned int* lastTid,
-    volatile unsigned int* lastEpoch, volatile uintptr_t* lastCaller)
+    volatile unsigned int* lastEpoch, volatile uintptr_t* lastCaller,
+    volatile GLint* drawFbo, volatile GLint* viewport, volatile GLint* program,
+    volatile uintptr_t* rwTarget)
 {
     if (!g_captureRenderDiagnostics) return;
     if (queueData && *queueData) {
@@ -1829,6 +1835,16 @@ static void CaptureRenderQueueDrawPayload(char** queueData, volatile unsigned in
             __atomic_store_n(&payload[i], word, __ATOMIC_RELAXED);
         }
     }
+    GLint currentFbo = 0, currentViewport[4] = {}, currentProgram = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &currentFbo);
+    glGetIntegerv(GL_VIEWPORT, currentViewport);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &currentProgram);
+    __atomic_store_n(drawFbo, currentFbo, __ATOMIC_RELAXED);
+    for (unsigned int i = 0; i < 4; ++i)
+        __atomic_store_n(&viewport[i], currentViewport[i], __ATOMIC_RELAXED);
+    __atomic_store_n(program, currentProgram, __ATOMIC_RELAXED);
+    __atomic_store_n(rwTarget, g_renderThreadTargetKnown ?
+        g_renderThreadCurrentRwTarget : g_currentRwTarget, __ATOMIC_RELAXED);
     __atomic_store_n(lastTid, (unsigned int)syscall(__NR_gettid), __ATOMIC_RELAXED);
     __atomic_store_n(lastEpoch, __atomic_load_n(&g_renderFrameEpoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
     __atomic_store_n(lastCaller, (uintptr_t)__builtin_return_address(0), __ATOMIC_RELAXED);
@@ -1839,7 +1855,9 @@ SDECL_HOOK(void, RqCommandDrawIndexed, char** queueData)
 {
     CaptureRenderQueueDrawPayload(queueData, g_rqDrawIndexedPayload,
         &g_rqDrawIndexedCommandCalls, &g_rqDrawIndexedLastTid,
-        &g_rqDrawIndexedLastEpoch, &g_rqDrawIndexedLastCaller);
+        &g_rqDrawIndexedLastEpoch, &g_rqDrawIndexedLastCaller,
+        &g_rqDrawIndexedFbo, g_rqDrawIndexedViewport,
+        &g_rqDrawIndexedProgram, &g_rqDrawIndexedRwTarget);
     RqCommandDrawIndexed(queueData);
 }
 
@@ -1847,21 +1865,10 @@ SDECL_HOOK(void, RqCommandDrawNonIndexed, char** queueData)
 {
     CaptureRenderQueueDrawPayload(queueData, g_rqDrawNonIndexedPayload,
         &g_rqDrawNonIndexedCommandCalls, &g_rqDrawNonIndexedLastTid,
-        &g_rqDrawNonIndexedLastEpoch, &g_rqDrawNonIndexedLastCaller);
+        &g_rqDrawNonIndexedLastEpoch, &g_rqDrawNonIndexedLastCaller,
+        &g_rqDrawNonIndexedFbo, g_rqDrawNonIndexedViewport,
+        &g_rqDrawNonIndexedProgram, &g_rqDrawNonIndexedRwTarget);
     RqCommandDrawNonIndexed(queueData);
-}
-
-SDECL_HOOK(void, RqCommandTargetSelect, char** queueData)
-{
-    void* target = NULL;
-    if (queueData && *queueData)
-        memcpy(&target, *queueData, sizeof(target));
-    g_renderThreadCurrentRwTarget = (uintptr_t)target;
-    g_renderThreadTargetKnown = true;
-    RecordRenderQueueCommandEvent(1u,(uintptr_t)target,(uintptr_t)__builtin_return_address(0));
-    __sync_fetch_and_add(&g_renderThreadTargetSelectCommandCalls, 1u);
-    __atomic_store_n(&g_renderThreadLastSelectedTarget, (uintptr_t)target, __ATOMIC_RELAXED);
-    RqCommandTargetSelect(queueData);
 }
 
 // Passive consumer-side command trace. No queue data or game state is modified.
@@ -2655,7 +2662,8 @@ void AppendRenderTraceDiagnostic()
     fprintf(f,"FSR preset: %s (%d)\n", GetFSRPresetName(GetFSRPreset()), GetFSRPreset());
     fprintf(f,"FSR render scale target: %d%%\n", GetFSRScalePercent());
     fprintf(f,"FSR RCAS sharpness: %d%%\n", GetFSRSharpnessPercent());
-    fprintf(f,"Scene redirect: ENABLED (validated RenderWare target + verified GTA backbuffer callsite; native fallback)\n");
+    fprintf(f,"Scene redirect: %s (diagnostic build gate; native rendering fallback)\n",
+        kEnableSceneRedirectForDiagnosticBuild ? "ENABLED" : "DISABLED");
     fprintf(f,"[Gameplay Scene Complexity Gate]\n");
     fprintf(f,"Rule: previous presented frame must have >=12 GL_TRIANGLES draws with >=1200 vertices\n");
     fprintf(f,"Previous frame: drawCalls=%u triangleDrawCalls=%u triangleVertices=%llu eligibleFrames=%u rejectedFrames=%u\n",
@@ -2849,7 +2857,7 @@ void AppendRenderTraceDiagnostic()
         (void*)__atomic_load_n(&g_graphicsThreadExitContext, __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_graphicsThreadExitSurface, __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_graphicsThreadExitCaller, __ATOMIC_RELAXED));
-    fprintf(f,"Command counts by ID (ID/name/count):\n");    fprintf(f,"[Native RenderQueue Draw Command Hooks]\\n");
+    fprintf(f,"Command counts by ID (ID/name/count):\n");    fprintf(f,"[Native RenderQueue Draw Command Hooks]\n");
     fprintf(f,"rqDrawIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\\n",
         (void*)g_rqDrawIndexedSymbolAddress, g_rqDrawIndexedHookAttempted ? "YES" : "NO",
         g_rqDrawIndexedHookInstalled ? "YES" : "NO",
@@ -2872,6 +2880,22 @@ void AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_rqDrawNonIndexedPayload[2], __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawNonIndexedPayload[3], __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_rqDrawNonIndexedLastCaller, __ATOMIC_RELAXED));
+    fprintf(f,"rqDrawIndexed GL state: FBO=%d viewport=%d,%d %dx%d program=%d RWtarget=%p\\n",
+        __atomic_load_n(&g_rqDrawIndexedFbo, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedViewport[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedViewport[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedViewport[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedViewport[3], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawIndexedProgram, __ATOMIC_RELAXED),
+        (void*)__atomic_load_n(&g_rqDrawIndexedRwTarget, __ATOMIC_RELAXED));
+    fprintf(f,"rqDrawNonIndexed GL state: FBO=%d viewport=%d,%d %dx%d program=%d RWtarget=%p\\n",
+        __atomic_load_n(&g_rqDrawNonIndexedFbo, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedViewport[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedViewport[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedViewport[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedViewport[3], __ATOMIC_RELAXED),
+        __atomic_load_n(&g_rqDrawNonIndexedProgram, __ATOMIC_RELAXED),
+        (void*)__atomic_load_n(&g_rqDrawNonIndexedRwTarget, __ATOMIC_RELAXED));
 
     for (unsigned int id = 0; id < 50; ++id) {
         const unsigned int count = __atomic_load_n(&g_renderQueueCommandCounts[id], __ATOMIC_RELAXED);
