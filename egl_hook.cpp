@@ -125,6 +125,41 @@ static GLint g_presentRedBits = -1, g_presentGreenBits = -1;
 static GLint g_presentBlueBits = -1, g_presentAlphaBits = -1;
 static GLint g_presentDepthBits = -1, g_presentStencilBits = -1;
 static GLenum g_presentGlError = GL_NO_ERROR;
+static unsigned long long g_lastPresentTimestampNs = 0;
+static unsigned long long g_presentIntervalTotalNs = 0;
+static unsigned long long g_presentIntervalMinNs = 0;
+static unsigned long long g_presentIntervalMaxNs = 0;
+static unsigned int g_presentIntervalSamples = 0;
+static unsigned int g_presentIntervalsOver33Ms = 0;
+static unsigned int g_presentIntervalsOver50Ms = 0;
+static unsigned int g_presentIntervalsOver100Ms = 0;
+
+static unsigned long long GetPresentMonotonicNs()
+{
+    struct timespec ts = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (unsigned long long)ts.tv_sec * 1000000000ULL +
+           (unsigned long long)ts.tv_nsec;
+}
+
+static void RecordSuccessfulPresentInterval()
+{
+    const unsigned long long now = GetPresentMonotonicNs();
+    if (!now) return;
+    if (g_lastPresentTimestampNs && now >= g_lastPresentTimestampNs) {
+        const unsigned long long delta = now - g_lastPresentTimestampNs;
+        if (g_presentIntervalSamples == 0 || delta < g_presentIntervalMinNs)
+            g_presentIntervalMinNs = delta;
+        if (delta > g_presentIntervalMaxNs) g_presentIntervalMaxNs = delta;
+        g_presentIntervalTotalNs += delta;
+        ++g_presentIntervalSamples;
+        if (delta > 33333333ULL) ++g_presentIntervalsOver33Ms;
+        if (delta > 50000000ULL) ++g_presentIntervalsOver50Ms;
+        if (delta > 100000000ULL) ++g_presentIntervalsOver100Ms;
+    }
+    g_lastPresentTimestampNs = now;
+}
+
 
 // Draw a persistent diagnostic label directly onto the presented game frame.
 // Uses scissored color clears, so it does not depend on GTA HUD symbols/fonts.
@@ -639,6 +674,24 @@ static bool AppendRenderTraceProgressDiagnostic()
     fprintf(file, "Successful eglSwapBuffers captured: %u\n", g_presentedFrames);
     fprintf(file, "Render trace hooks installed: %s\n", g_renderTraceInstalled ? "YES" : "NO");
     fprintf(file, "Final snapshot written: %s\n", g_traceSnapshotWritten ? "YES" : "NO");
+    fprintf(file, "\\n[Successful Present Interval Timing]\\n");
+    if (g_presentIntervalSamples) {
+        const double divisor = (double)g_presentIntervalSamples * 1000000.0;
+        fprintf(file, "Samples: %u\\n", g_presentIntervalSamples);
+        fprintf(file, "Average interval: %.3f ms\\n",
+            (double)g_presentIntervalTotalNs / divisor);
+        fprintf(file, "Minimum interval: %.3f ms\\n",
+            (double)g_presentIntervalMinNs / 1000000.0);
+        fprintf(file, "Maximum interval: %.3f ms\\n",
+            (double)g_presentIntervalMaxNs / 1000000.0);
+        fprintf(file, "Intervals over 33.3/50/100 ms: %u/%u/%u\\n",
+            g_presentIntervalsOver33Ms, g_presentIntervalsOver50Ms,
+            g_presentIntervalsOver100Ms);
+    } else {
+        fprintf(file, "Samples: 0 (monotonic clock unavailable or fewer than two successful presents)\\n");
+    }
+    fprintf(file, "Note: intervals are measured between successful eglSwapBuffers returns; they include game pacing and presentation waits, not GPU-only execution time.\\n");
+
     bool flushOk = fflush(file) == 0;
     int closeResult = fclose(file);
     if (logger && (!flushOk || closeResult != 0))
@@ -704,6 +757,7 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     SceneResolutionRedirectCapturePresentBoundary();
     EGLBoolean result = EglSwapBuffers(display, surface);
     if (result == EGL_TRUE) SceneResolutionRedirectOnSuccessfulPresent();
+    if (result == EGL_TRUE && captureBoundary) RecordSuccessfulPresentInterval();
     if(captureBoundary)RenderTraceOnSwapEnd(result==EGL_TRUE);
     if (result == EGL_TRUE && captureBoundary)
     {
