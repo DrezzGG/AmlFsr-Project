@@ -72,7 +72,7 @@ static void OnFSRModeChanged(int oldValue, int newValue, void* data)
         return;
     }
     if (oldValue != newValue)
-        SceneResolutionRedirectMarkPresetChangeForResume(newValue > 0);
+        SceneResolutionRedirectMarkPresetChange(newValue > 0);
     SaveChangedSetting("FSR preset");
 }
 

@@ -765,7 +765,7 @@ SDECL_HOOK(EGLBoolean, EglSwapBuffers, EGLDisplay display, EGLSurface surface)
     if (result == EGL_TRUE) {
         g_lastSuccessfulPresentNs = GetEglPresentMonotonicNs();
         SceneResolutionRedirectOnSuccessfulPresent();
-        SceneResolutionRedirectApplyPendingPresetResumeRecovery();
+        SceneResolutionRedirectApplyPendingPresetChangeRecovery();
     } else {
         const EGLint eglError = eglGetError();
         logger->Error("[AML FSR] eglSwapBuffers failed: surface=%p eglError=0x%X",
