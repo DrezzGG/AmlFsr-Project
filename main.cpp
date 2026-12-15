@@ -77,7 +77,7 @@ static void OnFSRModeChanged(int oldValue, int newValue, void* data)
         if (diagnostic)
         {
             fprintf(diagnostic,
-                "\\n[FSR Preset UI Callback] old=%d new=%d modeBefore=%d generationBefore=%u\\n",
+                "\n[FSR Preset UI Callback] old=%d new=%d modeBefore=%d generationBefore=%u\n",
                 oldValue, newValue, GetFSRMode(), GetFSRModeGeneration());
             fflush(diagnostic);
             fclose(diagnostic);
@@ -99,7 +99,7 @@ static void OnFSRModeChanged(int oldValue, int newValue, void* data)
         if (diagnostic)
         {
             fprintf(diagnostic,
-                "[FSR Preset UI Callback Result] modeAfter=%d generationAfter=%u changed=%s FSR=%s\\n",
+                "[FSR Preset UI Callback Result] modeAfter=%d generationAfter=%u changed=%s FSR=%s\n",
                 GetFSRMode(), GetFSRModeGeneration(),
                 oldValue != newValue ? "YES" : "NO",
                 IsFSREnabled() ? "ON" : "OFF");
