@@ -368,6 +368,8 @@ static volatile unsigned int g_sceneResumeRecoveryAttempts = 0;
 static volatile unsigned int g_sceneResumeRecoverySuccesses = 0;
 static volatile unsigned int g_sceneResumeRecoveryFailures = 0;
 static volatile int g_fsrPresetChangeRecoveryPending = 0;
+// A preset change may return to gameplay with only one qualified frame before RenderWare's alternating UI/composition pass. Permit one geometry-qualified frame to re-arm FSR after preset recovery only.
+static volatile int g_scenePresetRecoverySingleFrameGate = 0;
 static volatile unsigned int g_fsrPresetChangeRecoveryCount = 0;
 static volatile unsigned int g_sceneTargetRevalidationFailures = 0;
 static volatile unsigned int g_sceneTargetRebuilds = 0;
@@ -520,6 +522,14 @@ static volatile int g_sceneRedirectLastSurfaceWidth = 0;
 static volatile int g_sceneRedirectLastSurfaceHeight = 0;
 static volatile int g_sceneRedirectLastLowWidth = 0;
 static volatile int g_sceneRedirectLastLowHeight = 0;
+
+static bool IsSceneGameplayGateSatisfied()
+{
+    const unsigned int requiredFrames =
+        __atomic_load_n(&g_scenePresetRecoverySingleFrameGate, __ATOMIC_ACQUIRE)
+            ? 1u : kSceneGameplayStableFramesForRedirect;
+    return g_sceneGameplayEligibleStreak >= requiredFrames;
+}
 
 static void RecordSceneRedirectRejection(unsigned int reason,
     GLint drawFbo = -1, GLint readFbo = -1, const GLint* viewport = NULL,
@@ -772,7 +782,7 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
         __sync_fetch_and_add(&g_sceneResumeNativePresentSkips, 1u);
         return false;
     }
-    if (g_sceneGameplayEligibleStreak < kSceneGameplayStableFramesForRedirect) {
+    if (!IsSceneGameplayGateSatisfied()) {
         ++g_sceneGameplayGateStableSkips;
         return false;
     }
@@ -917,6 +927,9 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
 
     g_sceneRedirectActive = true;
     g_sceneRedirectTargetBound = true;
+    if (__atomic_exchange_n(&g_scenePresetRecoverySingleFrameGate, 0, __ATOMIC_ACQ_REL)) {
+        if (logger) logger->Info("[AML FSR] Preset recovery gameplay gate consumed after one geometry-qualified frame");
+    }
     g_sceneRedirectConsumedForPresent = true;
     __atomic_store_n(&g_sceneRedirectDrawCalls, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_sceneRedirectTargetUnboundDrawCalls, 0u, __ATOMIC_RELAXED);
@@ -1659,6 +1672,7 @@ void SceneResolutionRedirectMarkPresetChange(bool fsrEnabled)
         // Native mode disables the redirect at the next frame boundary.
         // Cancel a queued FSR rebuild if the user switches back to Native first.
         __atomic_store_n(&g_fsrPresetChangeRecoveryPending, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_scenePresetRecoverySingleFrameGate, 0, __ATOMIC_RELEASE);
         return;
     }
 
@@ -1716,6 +1730,7 @@ void SceneResolutionRedirectApplyPendingPresetChangeRecovery()
     g_sceneResumeNativePresentPending = true;
     g_sceneResumeNativePresentsRemaining = kSceneResumeNativePresentWarmupFrames;
     g_sceneResumeRecoveryContext = context;
+    __atomic_store_n(&g_scenePresetRecoverySingleFrameGate, 1, __ATOMIC_RELEASE);
     __sync_fetch_and_add(&g_fsrPresetChangeRecoveryCount, 1u);
     if (logger)
         logger->Info("[AML FSR] Preset-change recovery armed: nativeWarmup=%u mode=%d generation=%u",
@@ -1727,6 +1742,7 @@ void SceneResolutionRedirectApplyPendingPresetChangeRecovery()
             fprintf(file, "\n[FSR Preset-Change Recovery Armed]\n");
             fprintf(file, "Context=%p surface=%p mode=%d generation=%u\n",
                 (void*)context, (void*)surface, GetFSRMode(), GetFSRModeGeneration());
+            fprintf(file, "Gameplay re-arm gate: one geometry-qualified frame after preset recovery (normal lifecycle still requires two)\n");
             fprintf(file, "Action: reset render-thread scene state; keep native rendering for %u successful presents; refresh private FBO and FSR pipeline\n",
                 kSceneResumeNativePresentWarmupFrames);
             fflush(file);
@@ -4815,7 +4831,7 @@ static void TryRearmSceneResolutionRedirectForNextFrame()
         g_sceneResumeNativePresentPending ||
         g_sceneRedirectActive || g_sceneRedirectConsumedForPresent)
         return;
-    if (g_sceneGameplayEligibleStreak < kSceneGameplayStableFramesForRedirect) {
+    if (!IsSceneGameplayGateSatisfied()) {
         ++g_sceneGameplayGateStableSkips;
         return;
     }
