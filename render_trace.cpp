@@ -375,6 +375,8 @@ static volatile unsigned int g_fsrPresetChangeRecoveryCount = 0;
 // frozen scene can be correlated with redirect, FBO, and GTA skipFrame state.
 static volatile unsigned int g_fsrPresetRecoveryDiagFramesRemaining = 0;
 static volatile unsigned int g_fsrPresetRecoveryDiagFrameIndex = 0;
+// Count the first three successful FSR frames after a preset change for targeted pixel-signature diagnostics.
+static volatile unsigned int g_fsrPresetRecoverySignatureSamples = 0;
 static volatile unsigned int g_sceneTargetRevalidationFailures = 0;
 static volatile unsigned int g_sceneTargetRebuilds = 0;
 // Counts default-target rebinds kept inside the same redirected frame.
@@ -1304,11 +1306,23 @@ static bool ReadSceneFramebufferSignature(GLuint framebuffer, int width, int hei
 
 static void CaptureScenePresentationSignatures(unsigned int completedFrames)
 {
-    // Four sparse samples are enough to compare the private scene source,
-    // RenderWare destination, and actual EGL backbuffer without reading pixels
-    // continuously during gameplay.
-    if (completedFrames != 1 && completedFrames != 4 &&
-        completedFrames != 7 && completedFrames != 10)
+    // Capture the first three successful FSR frames after a preset change
+    // in addition to the initial sparse samples. Diagnostic-only.
+    const unsigned int recoveryRemaining =
+        __atomic_load_n(&g_fsrPresetRecoveryDiagFramesRemaining, __ATOMIC_ACQUIRE);
+    unsigned int recoverySampleIndex = 0;
+    bool presetRecoverySample = false;
+    if (recoveryRemaining > 0) {
+        const unsigned int previous =
+            __atomic_fetch_add(&g_fsrPresetRecoverySignatureSamples, 1u, __ATOMIC_ACQ_REL);
+        if (previous < 3u) {
+            recoverySampleIndex = previous + 1u;
+            presetRecoverySample = true;
+        }
+    }
+    const bool initialSample = completedFrames == 1 || completedFrames == 4 ||
+        completedFrames == 7 || completedFrames == 10;
+    if (!presetRecoverySample && !initialSample)
         return;
     if (completedFrames == g_sceneSignatureLastFsrCompleted)
         return;
@@ -1352,8 +1366,9 @@ static void CaptureScenePresentationSignatures(unsigned int completedFrames)
     FILE* file = fopen(path, "a");
     if (!file) return;
     fprintf(file, "\n[FSR Presentation Pixel Signature]\n");
-    fprintf(file, "FSR completed frame=%u destinationFBO=%d privateFBO=%u sceneSize=%dx%d sourceSize=%dx%d\n",
-        completedFrames, destinationFbo, g_sceneTargetFbo,
+    fprintf(file, "FSR completed frame=%u presetRecoverySample=%s sampleIndex=%u remaining=%u destinationFBO=%d privateFBO=%u sceneSize=%dx%d sourceSize=%dx%d\\n",
+        completedFrames, presetRecoverySample ? "YES" : "NO", recoverySampleIndex,
+        recoveryRemaining, destinationFbo, g_sceneTargetFbo,
         outputWidth, outputHeight, sourceWidth, sourceHeight);
     fprintf(file, "Private scene source: %s status=0x%X error=0x%X hash=0x%08X\n",
         sourceOk ? "READ_OK" : "READ_FAILED", (unsigned int)sourceStatus,
@@ -1739,6 +1754,9 @@ void SceneResolutionRedirectMarkPresetChange(bool fsrEnabled)
     __atomic_store_n(&g_fsrPresetChangeRecoveryPending, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fsrPresetRecoveryDiagFrameIndex, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fsrPresetRecoveryDiagFramesRemaining, 300u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fsrPresetRecoverySignatureSamples, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_scenePresentCorrelationLogged, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_scenePreSwapSnapshotValid, false, __ATOMIC_RELEASE);
     if (logger)
         logger->Info("[AML FSR] Preset-change recovery requested immediately: mode=%d generation=%u",
             GetFSRMode(), GetFSRModeGeneration());
