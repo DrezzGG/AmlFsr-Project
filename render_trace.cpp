@@ -267,6 +267,14 @@ static thread_local bool g_sceneRedirectConsumedForPresent = false;
 static thread_local bool g_sceneResumeNativePresentPending = false;
 static thread_local unsigned int g_sceneResumeNativePresentsRemaining = 0;
 static const unsigned int kSceneResumeNativePresentWarmupFrames = 3;
+// Require two consecutive geometry-qualified presents before re-enabling scene
+// redirection. This prevents a single stale gameplay frame from redirecting the
+// first pause/menu frame and keeps resume on native rendering until gameplay is stable.
+static const unsigned int kSceneGameplayStableFramesForRedirect = 2;
+static thread_local unsigned int g_sceneGameplayEligibleStreak = 0;
+static thread_local bool g_sceneGameplayEligibleLastFrame = false;
+static thread_local unsigned int g_sceneGameplayGateTransitions = 0;
+static thread_local unsigned int g_sceneGameplayGateStableSkips = 0;
 // Last settings generation consumed by this EGL render thread.
 static thread_local unsigned int g_sceneModeGenerationSeen = 0;
 // Classify the previously completed frame before allowing the default-backbuffer
@@ -734,6 +742,10 @@ static bool BeginSceneResolutionRedirectForRenderTarget(GLenum bindTarget,
     // private scene target. It must be rendered and successfully presented natively.
     if (g_sceneResumeNativePresentPending) {
         __sync_fetch_and_add(&g_sceneResumeNativePresentSkips, 1u);
+        return false;
+    }
+    if (g_sceneGameplayEligibleStreak < kSceneGameplayStableFramesForRedirect) {
+        ++g_sceneGameplayGateStableSkips;
         return false;
     }
 
@@ -1365,6 +1377,60 @@ void SceneResolutionRedirectOnSuccessfulPresent()
     g_lastPresentedTriangleStripVertices = g_presentTriangleStripVertices;
     g_lastPresentedTriangleFanDrawCalls = g_presentTriangleFanDrawCalls;
     g_lastPresentedTriangleFanVertices = g_presentTriangleFanVertices;
+    const unsigned int stableGateTriangleDraws =
+        g_lastPresentedTriangleDrawCalls +
+        g_lastPresentedTriangleStripDrawCalls +
+        g_lastPresentedTriangleFanDrawCalls;
+    const unsigned long long stableGateTriangleVertices =
+        g_lastPresentedTriangleVertices +
+        g_lastPresentedTriangleStripVertices +
+        g_lastPresentedTriangleFanVertices;
+    const bool stableGateFrameEligible =
+        stableGateTriangleDraws >= 12 && stableGateTriangleVertices >= 1200;
+    if (stableGateFrameEligible) {
+        if (g_sceneGameplayEligibleStreak < kSceneGameplayStableFramesForRedirect)
+            ++g_sceneGameplayEligibleStreak;
+    } else {
+        g_sceneGameplayEligibleStreak = 0;
+    }
+    if (stableGateFrameEligible != g_sceneGameplayEligibleLastFrame) {
+        ++g_sceneGameplayGateTransitions;
+        char transitionPath[1200] = {};
+        if (GetRendererFilePath("AmlFsr-Diagnostic.log",
+                transitionPath, sizeof(transitionPath))) {
+            FILE* transitionFile = fopen(transitionPath, "a");
+            if (transitionFile) {
+                fprintf(transitionFile, "\n[Scene Complexity Gate Transition]\n");
+                fprintf(transitionFile,
+                    "Present=%u state=%s stable-streak=%u required=%u\n",
+                    __atomic_load_n(&g_sceneRedirectPresentResets, __ATOMIC_RELAXED) + 1u,
+                    stableGateFrameEligible ? "GAMEPLAY_LIKE" : "MENU_OR_LOW_GEOMETRY",
+                    g_sceneGameplayEligibleStreak,
+                    kSceneGameplayStableFramesForRedirect);
+                fprintf(transitionFile,
+                    "Geometry: draws=%u triangles=%u/%llu strips=%u/%llu fans=%u/%llu\n",
+                    g_lastPresentedDrawCalls,
+                    g_lastPresentedTriangleDrawCalls,
+                    g_lastPresentedTriangleVertices,
+                    g_lastPresentedTriangleStripDrawCalls,
+                    g_lastPresentedTriangleStripVertices,
+                    g_lastPresentedTriangleFanDrawCalls,
+                    g_lastPresentedTriangleFanVertices);
+                fprintf(transitionFile,
+                    "EGL: context=%p surface=%p resume-native-pending=%s redirect-active=%s frame-active=%s FSR-completed=%u FSR-failed=%u\n",
+                    (void*)eglGetCurrentContext(),
+                    (void*)eglGetCurrentSurface(EGL_DRAW),
+                    g_sceneResumeNativePresentPending ? "YES" : "NO",
+                    g_sceneRedirectActive ? "YES" : "NO",
+                    g_sceneFrame.active ? "YES" : "NO",
+                    __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED),
+                    __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED));
+                fflush(transitionFile);
+                fclose(transitionFile);
+            }
+        }
+        g_sceneGameplayEligibleLastFrame = stableGateFrameEligible;
+    }
     for (unsigned int i = 0; i < kPrimitiveModeCount; ++i) {
         g_lastPresentedModeDraws[i] = g_presentModeDraws[i];
         g_lastPresentedModeVertices[i] = g_presentModeVertices[i];
@@ -1473,6 +1539,8 @@ static void ResetSceneRedirectLifecycleState(
         g_sceneInternalGl = false;
         g_sceneResumeNativePresentPending = false;
         g_sceneResumeNativePresentsRemaining = 0;
+        g_sceneGameplayEligibleStreak = 0;
+        g_sceneGameplayEligibleLastFrame = false;
 
         // Do not let pre-pause geometry satisfy the post-resume gameplay gate.
         g_presentDrawCalls = 0;
@@ -4480,6 +4548,10 @@ static void TryRearmSceneResolutionRedirectForNextFrame()
         g_sceneResumeNativePresentPending ||
         g_sceneRedirectActive || g_sceneRedirectConsumedForPresent)
         return;
+    if (g_sceneGameplayEligibleStreak < kSceneGameplayStableFramesForRedirect) {
+        ++g_sceneGameplayGateStableSkips;
+        return;
+    }
 
     // Re-evaluate the frame that was just presented. The initial backbuffer
     // bind gate alone is insufficient: blindly re-arming here can keep FSR
@@ -4603,6 +4675,9 @@ bool AppendRenderTraceDiagnostic()
         g_lastPresentedTriangleStripVertices +
         g_lastPresentedTriangleFanVertices;
     fprintf(f,"Rule: previous presented frame must have >=12 triangle-family draws with >=1200 vertices (TRIANGLES + TRIANGLE_STRIP + TRIANGLE_FAN)\n");
+    fprintf(f,"Pause/resume safety gate: %u consecutive eligible presents required; current streak=%u transitions=%u stable-gate skips=%u\n",
+        kSceneGameplayStableFramesForRedirect, g_sceneGameplayEligibleStreak,
+        g_sceneGameplayGateTransitions, g_sceneGameplayGateStableSkips);
     fprintf(f,"Previous frame: drawCalls=%u TRIANGLES=%u/%llu triangleFamily=%u/%llu eligibleFrames=%u rejectedFrames=%u\n",
         g_lastPresentedDrawCalls, g_lastPresentedTriangleDrawCalls,
         g_lastPresentedTriangleVertices, snapshotTriangleFamilyDraws,
