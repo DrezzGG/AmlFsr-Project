@@ -4128,6 +4128,28 @@ static void HookOf_MobileMenuExit(void* self)
             (void*)eglGetCurrentSurface(EGL_DRAW),
             (unsigned int)syscall(__NR_gettid));
     }
+
+    // This may happen long after the bounded startup capture has completed.
+    // Append directly to the diagnostic file so the next user upload includes
+    // the actual menu-exit counter observed on the device.
+    if (before != 0 || bypassed) {
+        char path[1200] = {};
+        if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
+            FILE* file = fopen(path, "a");
+            if (file) {
+                fprintf(file, "\\n[MobileMenu Exit Swap Recovery]\\n");
+                fprintf(file, "skipFrame before=%d after=%d bypassed=%s FSR=%s\\n",
+                    before, after, bypassed ? "YES" : "NO",
+                    IsFSREnabled() ? "ON" : "OFF");
+                fprintf(file, "EGL context=%p surface=%p tid=%u\\n",
+                    (void*)eglGetCurrentContext(),
+                    (void*)eglGetCurrentSurface(EGL_DRAW),
+                    (unsigned int)syscall(__NR_gettid));
+                fflush(file);
+                fclose(file);
+            }
+        }
+    }
 }
 
 void InstallRenderWareTraceHooks(void* gameHandle)
