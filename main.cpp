@@ -66,6 +66,24 @@ static void SaveChangedSetting(const char* settingName)
 
 static void OnFSRModeChanged(int oldValue, int newValue, void* data)
 {
+    // Record the settings callback itself in the diagnostic file. The previous
+    // capture had no preset-recovery samples, so this distinguishes a missed
+    // SAUtils callback from a render-thread recovery that never gets armed.
+    char diagnosticPath[1200] = {};
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log",
+            diagnosticPath, sizeof(diagnosticPath)))
+    {
+        FILE* diagnostic = fopen(diagnosticPath, "a");
+        if (diagnostic)
+        {
+            fprintf(diagnostic,
+                "\\n[FSR Preset UI Callback] old=%d new=%d modeBefore=%d generationBefore=%u\\n",
+                oldValue, newValue, GetFSRMode(), GetFSRModeGeneration());
+            fflush(diagnostic);
+            fclose(diagnostic);
+        }
+    }
+
     if (!SetFSRMode(newValue))
     {
         logger->Error("[AML FSR] Invalid FSR mode: %d", newValue);
@@ -73,6 +91,22 @@ static void OnFSRModeChanged(int oldValue, int newValue, void* data)
     }
     if (oldValue != newValue)
         SceneResolutionRedirectMarkPresetChange(newValue > 0);
+
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log",
+            diagnosticPath, sizeof(diagnosticPath)))
+    {
+        FILE* diagnostic = fopen(diagnosticPath, "a");
+        if (diagnostic)
+        {
+            fprintf(diagnostic,
+                "[FSR Preset UI Callback Result] modeAfter=%d generationAfter=%u changed=%s FSR=%s\\n",
+                GetFSRMode(), GetFSRModeGeneration(),
+                oldValue != newValue ? "YES" : "NO",
+                IsFSREnabled() ? "ON" : "OFF");
+            fflush(diagnostic);
+            fclose(diagnostic);
+        }
+    }
     SaveChangedSetting("FSR preset");
 }
 
