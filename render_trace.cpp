@@ -137,6 +137,20 @@ static GLint g_lastScissor[4] = {};
 static GLenum g_activeTextureUnit = GL_TEXTURE0;
 static GLuint g_boundTexture2D[8] = {};
 
+// GTA's MobileMenu::Exit sets the exported skipFrame counter after leaving
+// the in-game pause menu. The RenderWare GLES raster-present path skips
+// rqSwapBuffers while this counter is nonzero. Resolve both by symbol so this
+// remains tied to the target libGTASA build rather than a copied v2.10 offset.
+static uintptr_t g_mobileMenuExitSymbolAddress = 0;
+static volatile int* g_gameSkipFrameGlobal = NULL;
+static bool g_mobileMenuExitHookAttempted = false;
+static bool g_mobileMenuExitHookInstalled = false;
+static void (*MobileMenuExitOriginal)(void*) = NULL;
+static volatile unsigned int g_mobileMenuExitCalls = 0;
+static volatile unsigned int g_mobileResumeSkipBypassCount = 0;
+static volatile int g_mobileResumeSkipBeforeLast = -1;
+static volatile int g_mobileResumeSkipAfterLast = -1;
+
 static unsigned int g_drawArraysCalls = 0, g_drawElementsCalls = 0;
 
 // Read-only snapshots around high-level scene callbacks. These records establish
@@ -4078,6 +4092,43 @@ static bool InstallAltRenderTargetHook(const char* label, const char* symbolName
     return record->inlineInstalled || record->pltInstalled;
 }
 
+static void HookOf_MobileMenuExit(void* self)
+{
+    if (!MobileMenuExitOriginal)
+        return;
+
+    // Let the game perform its normal menu cleanup first. The v2.10 matching
+    // source sets skipFrame=2 here; our v2.00 ELF report independently exposes
+    // both MobileMenu::Exit and the skipFrame data symbol. Only bypass that
+    // exact two-swap hold when FSR is enabled; keep stock behavior otherwise.
+    MobileMenuExitOriginal(self);
+
+    __sync_fetch_and_add(&g_mobileMenuExitCalls, 1u);
+    if (!g_gameSkipFrameGlobal)
+        return;
+
+    const int before = __atomic_load_n(g_gameSkipFrameGlobal, __ATOMIC_ACQUIRE);
+    int after = before;
+    bool bypassed = false;
+    if (IsFSREnabled() && before == 2) {
+        __atomic_store_n(g_gameSkipFrameGlobal, 0, __ATOMIC_RELEASE);
+        after = __atomic_load_n(g_gameSkipFrameGlobal, __ATOMIC_ACQUIRE);
+        bypassed = (after == 0);
+        if (bypassed)
+            __sync_fetch_and_add(&g_mobileResumeSkipBypassCount, 1u);
+    }
+    __atomic_store_n(&g_mobileResumeSkipBeforeLast, before, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mobileResumeSkipAfterLast, after, __ATOMIC_RELAXED);
+
+    if (logger && (before != 0 || bypassed)) {
+        logger->Info("[AML FSR] MobileMenu::Exit resume boundary: skipFrame %d -> %d; FSR=%s bypassed=%s context=%p surface=%p tid=%u",
+            before, after, IsFSREnabled() ? "ON" : "OFF",
+            bypassed ? "YES" : "NO",
+            (void*)eglGetCurrentContext(),
+            (void*)eglGetCurrentSurface(EGL_DRAW),
+            (unsigned int)syscall(__NR_gettid));
+    }
+}
 
 void InstallRenderWareTraceHooks(void* gameHandle)
 {
@@ -4150,6 +4201,27 @@ void InstallRenderWareTraceHooks(void* gameHandle)
             g_idleHookInstalled ? "INSTALLED" : "FAILED",
             (void*)g_idleSymbolAddress, (void*)IdleBoundary);
     }
+
+    // Symbol-based pause-resume recovery for the native RenderWare swap hold.
+    const char* mobileMenuExitSymbol = "_ZN10MobileMenu4ExitEv";
+    g_mobileMenuExitSymbolAddress = aml->GetSym(gameHandle, mobileMenuExitSymbol);
+    g_gameSkipFrameGlobal = (volatile int*)aml->GetSym(gameHandle, "skipFrame");
+    LogGameSymbol("MobileMenu::Exit()", g_mobileMenuExitSymbolAddress);
+    LogGameSymbol("skipFrame global", (uintptr_t)g_gameSkipFrameGlobal);
+    if (g_mobileMenuExitSymbolAddress && g_gameSkipFrameGlobal) {
+        g_mobileMenuExitHookAttempted = true;
+        g_mobileMenuExitHookInstalled = aml->Hook(
+            (void*)g_mobileMenuExitSymbolAddress,
+            (void*)(&HookOf_MobileMenuExit),
+            (void**)(&MobileMenuExitOriginal));
+    }
+    logger->Info("[AML FSR] Mobile pause-resume swap recovery hook: attempted=%s installed=%s symbol=%p skipFrame=%p original=%p",
+        g_mobileMenuExitHookAttempted ? "YES" : "NO",
+        g_mobileMenuExitHookInstalled ? "YES" : "NO",
+        (void*)g_mobileMenuExitSymbolAddress,
+        (void*)g_gameSkipFrameGlobal,
+        (void*)MobileMenuExitOriginal);
+
     if (g_render2dSymbolAddress) {
         g_render2dHookInstalled = aml->Hook((void*)g_render2dSymbolAddress,
             (void*)(&HookOf_Render2dStuffBoundary), (void**)(&Render2dStuffBoundary));
@@ -4678,6 +4750,13 @@ bool AppendRenderTraceDiagnostic()
     fprintf(f,"Pause/resume safety gate: %u consecutive eligible presents required; current streak=%u transitions=%u stable-gate skips=%u\n",
         kSceneGameplayStableFramesForRedirect, g_sceneGameplayEligibleStreak,
         g_sceneGameplayGateTransitions, g_sceneGameplayGateStableSkips);
+    fprintf(f,"MobileMenu::Exit pause-resume swap recovery: hook=%s symbol=%p skipFrame=%p calls=%u bypasses=%u last-skipFrame=%d->%d\n",
+        g_mobileMenuExitHookInstalled ? "INSTALLED" : "NOT_INSTALLED",
+        (void*)g_mobileMenuExitSymbolAddress, (void*)g_gameSkipFrameGlobal,
+        __atomic_load_n(&g_mobileMenuExitCalls, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_mobileResumeSkipBypassCount, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_mobileResumeSkipBeforeLast, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_mobileResumeSkipAfterLast, __ATOMIC_RELAXED));
     fprintf(f,"Previous frame: drawCalls=%u TRIANGLES=%u/%llu triangleFamily=%u/%llu eligibleFrames=%u rejectedFrames=%u\n",
         g_lastPresentedDrawCalls, g_lastPresentedTriangleDrawCalls,
         g_lastPresentedTriangleVertices, snapshotTriangleFamilyDraws,

@@ -14,7 +14,7 @@ LOCAL_SRC_FILES := \
     mod/logger.cpp \
     mod/config.cpp
 
-LOCAL_CPPFLAGS := -std=c++17 -O2 -DNDEBUG -fvisibility=hidden -DAML_FSR_BUILD_ID=\"PAUSE_RESUME_STABLE_GATE_416\"
+LOCAL_CPPFLAGS := -std=c++17 -O2 -DNDEBUG -fvisibility=hidden -DAML_FSR_BUILD_ID=\"PAUSE_SKIPFRAME_BYPASS_418\"
 
 LOCAL_C_INCLUDES += \
     $(LOCAL_PATH) \
