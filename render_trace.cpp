@@ -371,6 +371,10 @@ static volatile int g_fsrPresetChangeRecoveryPending = 0;
 // A preset change may return to gameplay with only one qualified frame before RenderWare's alternating UI/composition pass. Permit one geometry-qualified frame to re-arm FSR after preset recovery only.
 static volatile int g_scenePresetRecoverySingleFrameGate = 0;
 static volatile unsigned int g_fsrPresetChangeRecoveryCount = 0;
+// Capture a bounded per-present trace after each preset change so a persistent
+// frozen scene can be correlated with redirect, FBO, and GTA skipFrame state.
+static volatile unsigned int g_fsrPresetRecoveryDiagFramesRemaining = 0;
+static volatile unsigned int g_fsrPresetRecoveryDiagFrameIndex = 0;
 static volatile unsigned int g_sceneTargetRevalidationFailures = 0;
 static volatile unsigned int g_sceneTargetRebuilds = 0;
 // Counts default-target rebinds kept inside the same redirected frame.
@@ -1516,6 +1520,61 @@ void SceneResolutionRedirectOnSuccessfulPresent()
     // the redirect here so every following frame is captured, not only frames
     // where the game happens to rebind the target.
     TryRearmSceneResolutionRedirectForNextFrame();
+
+    // Keep a short, low-frequency trace after a preset change. This records
+    // whether native presents resume, whether the private FBO is rebuilt, and
+    // whether FSR redirect actually starts again while the world is frozen.
+    const unsigned int diagRemaining =
+        __atomic_load_n(&g_fsrPresetRecoveryDiagFramesRemaining, __ATOMIC_ACQUIRE);
+    if (diagRemaining > 0) {
+        const unsigned int diagIndex =
+            __atomic_add_fetch(&g_fsrPresetRecoveryDiagFrameIndex, 1u, __ATOMIC_ACQ_REL);
+        if (diagIndex == 1u || (diagIndex % 10u) == 0u || diagRemaining == 1u) {
+            char diagPath[1200] = {};
+            if (GetRendererFilePath("AmlFsr-Diagnostic.log", diagPath, sizeof(diagPath))) {
+                FILE* diagFile = fopen(diagPath, "a");
+                if (diagFile) {
+                    const int skipFrame = g_gameSkipFrameGlobal
+                        ? __atomic_load_n(g_gameSkipFrameGlobal, __ATOMIC_ACQUIRE) : -1;
+                    fprintf(diagFile,
+                        "[FSR Preset Recovery Present] index=%u remaining=%u mode=%d generation=%u pending=%d resumePending=%s nativeRemaining=%u skipFrame=%d\\n",
+                        diagIndex, diagRemaining, GetFSRMode(), GetFSRModeGeneration(),
+                        __atomic_load_n(&g_fsrPresetChangeRecoveryPending, __ATOMIC_ACQUIRE),
+                        g_sceneResumeNativePresentPending ? "YES" : "NO",
+                        g_sceneResumeNativePresentsRemaining, skipFrame);
+                    fprintf(diagFile,
+                        "EGL context=%p surface=%p redirect=%s frame=%s sceneFbo=%u sceneContext=%p capturedDrawFbo=%d candidateFbo=%u gameplayStreak=%u\\n",
+                        (void*)eglGetCurrentContext(), (void*)eglGetCurrentSurface(EGL_DRAW),
+                        g_sceneRedirectActive ? "YES" : "NO",
+                        g_sceneFrame.active ? "YES" : "NO",
+                        (unsigned int)g_sceneTargetFbo, (void*)g_sceneTargetContext,
+                        g_sceneFrame.drawFbo, (unsigned int)g_sceneCandidateFbo,
+                        g_sceneGameplayEligibleStreak);
+                    fprintf(diagFile,
+                        "FSR completed=%u failed=%u lastOk=%s lastDestination=%d lastPrivateFbo=%u targetRebuilds=%u revalidationFailures=%u resumeRecovery=%u/%u/%u\\n",
+                        __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_sceneLastCompletedFsrOk, __ATOMIC_RELAXED) ? "YES" : "NO",
+                        __atomic_load_n(&g_sceneLastCompletedDestinationFbo, __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_sceneLastCompletedPrivateFbo, __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_sceneTargetRebuilds, __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_sceneTargetRevalidationFailures, __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_sceneResumeRecoveryAttempts, __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_sceneResumeRecoverySuccesses, __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_sceneResumeRecoveryFailures, __ATOMIC_RELAXED));
+                    fprintf(diagFile,
+                        "Last presented geometry draws=%u triangles=%u/%llu strips=%u/%llu fans=%u/%llu\\n",
+                        g_lastPresentedDrawCalls, g_lastPresentedTriangleDrawCalls,
+                        g_lastPresentedTriangleVertices, g_lastPresentedTriangleStripDrawCalls,
+                        g_lastPresentedTriangleStripVertices, g_lastPresentedTriangleFanDrawCalls,
+                        g_lastPresentedTriangleFanVertices);
+                    fflush(diagFile);
+                    fclose(diagFile);
+                }
+            }
+        }
+        __atomic_fetch_sub(&g_fsrPresetRecoveryDiagFramesRemaining, 1u, __ATOMIC_ACQ_REL);
+    }
 }
 // A pause/resume or window-surface replacement is a hard boundary for the
 // private scene redirect. Restore the native target while its owning EGL
@@ -1673,10 +1732,13 @@ void SceneResolutionRedirectMarkPresetChange(bool fsrEnabled)
         // Cancel a queued FSR rebuild if the user switches back to Native first.
         __atomic_store_n(&g_fsrPresetChangeRecoveryPending, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_scenePresetRecoverySingleFrameGate, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fsrPresetRecoveryDiagFramesRemaining, 0u, __ATOMIC_RELEASE);
         return;
     }
 
     __atomic_store_n(&g_fsrPresetChangeRecoveryPending, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fsrPresetRecoveryDiagFrameIndex, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fsrPresetRecoveryDiagFramesRemaining, 300u, __ATOMIC_RELEASE);
     if (logger)
         logger->Info("[AML FSR] Preset-change recovery requested immediately: mode=%d generation=%u",
             GetFSRMode(), GetFSRModeGeneration());
