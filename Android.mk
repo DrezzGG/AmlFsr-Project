@@ -14,7 +14,7 @@ LOCAL_SRC_FILES := \
     mod/logger.cpp \
     mod/config.cpp
 
-LOCAL_CPPFLAGS := -std=c++17 -O2 -DNDEBUG -fvisibility=hidden -DAML_FSR_BUILD_ID=\"PAUSE_ONRESUME_INLINE_BYPASS_419\"
+LOCAL_CPPFLAGS := -std=c++17 -O2 -DNDEBUG -fvisibility=hidden -DAML_FSR_BUILD_ID=\"PRESET_CHANGE_RESUME_RECOVERY_420\"
 
 LOCAL_C_INCLUDES += \
     $(LOCAL_PATH) \
