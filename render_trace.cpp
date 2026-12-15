@@ -1537,13 +1537,13 @@ void SceneResolutionRedirectOnSuccessfulPresent()
                     const int skipFrame = g_gameSkipFrameGlobal
                         ? __atomic_load_n(g_gameSkipFrameGlobal, __ATOMIC_ACQUIRE) : -1;
                     fprintf(diagFile,
-                        "[FSR Preset Recovery Present] index=%u remaining=%u mode=%d generation=%u pending=%d resumePending=%s nativeRemaining=%u skipFrame=%d\\n",
+                        "[FSR Preset Recovery Present] index=%u remaining=%u mode=%d generation=%u pending=%d resumePending=%s nativeRemaining=%u skipFrame=%d\n",
                         diagIndex, diagRemaining, GetFSRMode(), GetFSRModeGeneration(),
                         __atomic_load_n(&g_fsrPresetChangeRecoveryPending, __ATOMIC_ACQUIRE),
                         g_sceneResumeNativePresentPending ? "YES" : "NO",
                         g_sceneResumeNativePresentsRemaining, skipFrame);
                     fprintf(diagFile,
-                        "EGL context=%p surface=%p redirect=%s frame=%s sceneFbo=%u sceneContext=%p capturedDrawFbo=%d candidateFbo=%u gameplayStreak=%u\\n",
+                        "EGL context=%p surface=%p redirect=%s frame=%s sceneFbo=%u sceneContext=%p capturedDrawFbo=%d candidateFbo=%u gameplayStreak=%u\n",
                         (void*)eglGetCurrentContext(), (void*)eglGetCurrentSurface(EGL_DRAW),
                         g_sceneRedirectActive ? "YES" : "NO",
                         g_sceneFrame.active ? "YES" : "NO",
@@ -1551,7 +1551,7 @@ void SceneResolutionRedirectOnSuccessfulPresent()
                         g_sceneFrame.drawFbo, (unsigned int)g_sceneCandidateFbo,
                         g_sceneGameplayEligibleStreak);
                     fprintf(diagFile,
-                        "FSR completed=%u failed=%u lastOk=%s lastDestination=%d lastPrivateFbo=%u targetRebuilds=%u revalidationFailures=%u resumeRecovery=%u/%u/%u\\n",
+                        "FSR completed=%u failed=%u lastOk=%s lastDestination=%d lastPrivateFbo=%u targetRebuilds=%u revalidationFailures=%u resumeRecovery=%u/%u/%u\n",
                         __atomic_load_n(&g_sceneRedirectFsrCompleted, __ATOMIC_RELAXED),
                         __atomic_load_n(&g_sceneRedirectFsrFailed, __ATOMIC_RELAXED),
                         __atomic_load_n(&g_sceneLastCompletedFsrOk, __ATOMIC_RELAXED) ? "YES" : "NO",
@@ -1563,7 +1563,7 @@ void SceneResolutionRedirectOnSuccessfulPresent()
                         __atomic_load_n(&g_sceneResumeRecoverySuccesses, __ATOMIC_RELAXED),
                         __atomic_load_n(&g_sceneResumeRecoveryFailures, __ATOMIC_RELAXED));
                     fprintf(diagFile,
-                        "Last presented geometry draws=%u triangles=%u/%llu strips=%u/%llu fans=%u/%llu\\n",
+                        "Last presented geometry draws=%u triangles=%u/%llu strips=%u/%llu fans=%u/%llu\n",
                         g_lastPresentedDrawCalls, g_lastPresentedTriangleDrawCalls,
                         g_lastPresentedTriangleVertices, g_lastPresentedTriangleStripDrawCalls,
                         g_lastPresentedTriangleStripVertices, g_lastPresentedTriangleFanDrawCalls,
@@ -1783,8 +1783,8 @@ void SceneResolutionRedirectApplyPendingPresetChangeRecovery()
             if (GetRendererFilePath("AmlFsr-Diagnostic.log", skipPath, sizeof(skipPath))) {
                 FILE* skipFile = fopen(skipPath, "a");
                 if (skipFile) {
-                    fprintf(skipFile, "\\n[FSR Preset skipFrame Recovery]\\n");
-                    fprintf(skipFile, "skipFrame before=2 after=%d context=%p surface=%p\\n",
+                    fprintf(skipFile, "\n[FSR Preset skipFrame Recovery]\n");
+                    fprintf(skipFile, "skipFrame before=2 after=%d context=%p surface=%p\n",
                         __atomic_load_n(g_gameSkipFrameGlobal, __ATOMIC_ACQUIRE),
                         (void*)context, (void*)surface);
                     fflush(skipFile);
