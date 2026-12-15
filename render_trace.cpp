@@ -1677,8 +1677,8 @@ void SceneResolutionRedirectApplyPendingPresetResumeRecovery()
         if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
             FILE* file = fopen(path, "a");
             if (file) {
-                fprintf(file, "\\n[FSR Preset-Resume Recovery Coalesced]\\n");
-                fprintf(file, "Context=%p surface=%p reason=existing EGL native-present recovery\\n",
+                fprintf(file, "\n[FSR Preset-Resume Recovery Coalesced]\n");
+                fprintf(file, "Context=%p surface=%p reason=existing EGL native-present recovery\n",
                     (void*)context, (void*)surface);
                 fflush(file);
                 fclose(file);
@@ -1701,10 +1701,10 @@ void SceneResolutionRedirectApplyPendingPresetResumeRecovery()
     if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
         FILE* file = fopen(path, "a");
         if (file) {
-            fprintf(file, "\\n[FSR Preset-Resume Recovery Armed]\\n");
-            fprintf(file, "Context=%p surface=%p mode=%d generation=%u\\n",
+            fprintf(file, "\n[FSR Preset-Resume Recovery Armed]\n");
+            fprintf(file, "Context=%p surface=%p mode=%d generation=%u\n",
                 (void*)context, (void*)surface, GetFSRMode(), GetFSRModeGeneration());
-            fprintf(file, "Action: reset render-thread scene state; keep native rendering for %u successful presents; refresh private FBO and FSR pipeline\\n",
+            fprintf(file, "Action: reset render-thread scene state; keep native rendering for %u successful presents; refresh private FBO and FSR pipeline\n",
                 kSceneResumeNativePresentWarmupFrames);
             fflush(file);
             fclose(file);
@@ -4249,8 +4249,8 @@ static void HookOf_MainMenuScreenOnResume(void)
         if (GetRendererFilePath("AmlFsr-Diagnostic.log", requestPath, sizeof(requestPath))) {
             FILE* requestFile = fopen(requestPath, "a");
             if (requestFile) {
-                fprintf(requestFile, "\\n[FSR Preset-Resume Recovery Requested]\\n");
-                fprintf(requestFile, "mode=%d generation=%u EGL context=%p surface=%p\\n",
+                fprintf(requestFile, "\n[FSR Preset-Resume Recovery Requested]\n");
+                fprintf(requestFile, "mode=%d generation=%u EGL context=%p surface=%p\n",
                     GetFSRMode(), GetFSRModeGeneration(),
                     (void*)eglGetCurrentContext(), (void*)eglGetCurrentSurface(EGL_DRAW));
                 fflush(requestFile);
@@ -5024,7 +5024,7 @@ bool AppendRenderTraceDiagnostic()
         fprintf(f,"No successful-present framebuffer snapshot captured after FSR completion.\n");
     }
 
-    fprintf(f,"\\n[Native Main Frame Boundaries - GTA SA 2.00]\n");
+    fprintf(f,"\n[Native Main Frame Boundaries - GTA SA 2.00]\n");
     fprintf(f,"Idle symbol=%p hook=%s calls=%u\n",
         (void*)g_idleSymbolAddress, g_idleHookInstalled ? "INSTALLED" : "FAILED",
         __atomic_load_n(&g_idleCalls, __ATOMIC_RELAXED));
@@ -5326,7 +5326,7 @@ bool AppendRenderTraceDiagnostic()
         (void*)__atomic_load_n(&g_graphicsThreadExitSurface, __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_graphicsThreadExitCaller, __ATOMIC_RELAXED));
     fprintf(f,"Command counts by ID (ID/name/count):\n");    fprintf(f,"[Native RenderQueue Draw Command Hooks]\n");
-    fprintf(f,"rqDrawIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\\n",
+    fprintf(f,"rqDrawIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\n",
         (void*)g_rqDrawIndexedSymbolAddress, g_rqDrawIndexedHookAttempted ? "YES" : "NO",
         g_rqDrawIndexedHookInstalled ? "YES" : "NO",
         __atomic_load_n(&g_rqDrawIndexedCommandCalls, __ATOMIC_RELAXED),
@@ -5337,7 +5337,7 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_rqDrawIndexedPayload[2], __ATOMIC_RELAXED),
         __atomic_load_n(&g_rqDrawIndexedPayload[3], __ATOMIC_RELAXED),
         (void*)__atomic_load_n(&g_rqDrawIndexedLastCaller, __ATOMIC_RELAXED));
-    fprintf(f,"rqDrawNonIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\\n",
+    fprintf(f,"rqDrawNonIndexed symbol=%p attempted=%s installed=%s calls=%u tid=%u epoch=%u payload=%08X,%08X,%08X,%08X caller=%p\n",
         (void*)g_rqDrawNonIndexedSymbolAddress, g_rqDrawNonIndexedHookAttempted ? "YES" : "NO",
         g_rqDrawNonIndexedHookInstalled ? "YES" : "NO",
         __atomic_load_n(&g_rqDrawNonIndexedCommandCalls, __ATOMIC_RELAXED),
