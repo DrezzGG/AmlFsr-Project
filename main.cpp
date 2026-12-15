@@ -4,6 +4,7 @@
 #include <isautils.h>
 #include "renderer_config.h"
 #include "loading_diagnostics.h"
+#include "render_trace.h"
 
 void InstallEGLCreateContextHook();
 void BeginDiagnosticSession();
@@ -70,6 +71,8 @@ static void OnFSRModeChanged(int oldValue, int newValue, void* data)
         logger->Error("[AML FSR] Invalid FSR mode: %d", newValue);
         return;
     }
+    if (oldValue != newValue)
+        SceneResolutionRedirectMarkPresetChangeForResume(newValue > 0);
     SaveChangedSetting("FSR preset");
 }
 

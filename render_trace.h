@@ -9,6 +9,8 @@ void SetRenderTraceStatus(int status);
 void EndSceneResolutionRedirectAtFrameBoundary();
 void SceneResolutionRedirectCapturePresentBoundary();
 void SceneResolutionRedirectOnSuccessfulPresent();
+void SceneResolutionRedirectMarkPresetChangeForResume(bool fsrEnabled);
+void SceneResolutionRedirectApplyPendingPresetResumeRecovery();
 void RenderTraceOnSwapBegin(EGLDisplay display,EGLSurface surface);
 void RenderTraceOnSwapEnd(bool success);
 void AbandonRenderTraceContext(EGLContext context);

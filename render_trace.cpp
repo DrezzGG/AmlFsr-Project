@@ -367,6 +367,9 @@ static thread_local EGLContext g_sceneResumeRecoveryContext = EGL_NO_CONTEXT;
 static volatile unsigned int g_sceneResumeRecoveryAttempts = 0;
 static volatile unsigned int g_sceneResumeRecoverySuccesses = 0;
 static volatile unsigned int g_sceneResumeRecoveryFailures = 0;
+static volatile int g_fsrPresetChangedSinceResume = 0;
+static volatile int g_fsrPresetResumeRecoveryPending = 0;
+static volatile unsigned int g_fsrPresetResumeRecoveryCount = 0;
 static volatile unsigned int g_sceneTargetRevalidationFailures = 0;
 static volatile unsigned int g_sceneTargetRebuilds = 0;
 // Counts default-target rebinds kept inside the same redirected frame.
@@ -1647,6 +1650,66 @@ static void ResetSceneRedirectLifecycleState(
             reason ? reason : "unspecified", (void*)context,
             nativeTargetRestored ? "YES" : "NO",
             contextLost ? "YES" : "NO");
+}
+
+void SceneResolutionRedirectMarkPresetChangeForResume(bool fsrEnabled)
+{
+    // Settings run on the menu thread; only publish a flag here, never touch GL state.
+    __atomic_store_n(&g_fsrPresetChangedSinceResume, fsrEnabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+void SceneResolutionRedirectApplyPendingPresetResumeRecovery()
+{
+    if (!__atomic_load_n(&g_fsrPresetResumeRecoveryPending, __ATOMIC_ACQUIRE))
+        return;
+    const EGLContext context = eglGetCurrentContext();
+    const EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+    if (context == EGL_NO_CONTEXT || surface == EGL_NO_SURFACE)
+        return; // Keep it pending until a successful present has a live EGL binding.
+    int expected = 1;
+    if (!__atomic_compare_exchange_n(&g_fsrPresetResumeRecoveryPending, &expected, 0,
+            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    if (g_sceneResumeNativePresentPending && g_sceneResumeRecoveryContext == context) {
+        // Existing surface/present-gap recovery already performs the same target refresh.
+        if (logger) logger->Info("[AML FSR] Preset-resume recovery coalesced with existing EGL recovery");
+        char path[1200] = {};
+        if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
+            FILE* file = fopen(path, "a");
+            if (file) {
+                fprintf(file, "\\n[FSR Preset-Resume Recovery Coalesced]\\n");
+                fprintf(file, "Context=%p surface=%p reason=existing EGL native-present recovery\\n",
+                    (void*)context, (void*)surface);
+                fflush(file);
+                fclose(file);
+            }
+        }
+        return;
+    }
+    // Run after a completed present on the owning GL thread. The next three presents stay native,
+    // then the existing recovery path rebuilds the private scene FBO and refreshes the FSR pipeline.
+    ResetSceneRedirectLifecycleState(context, false, surface,
+        "FSR_PRESET_CHANGED_BEFORE_GAME_RESUME");
+    g_sceneResumeNativePresentPending = true;
+    g_sceneResumeNativePresentsRemaining = kSceneResumeNativePresentWarmupFrames;
+    g_sceneResumeRecoveryContext = context;
+    __sync_fetch_and_add(&g_fsrPresetResumeRecoveryCount, 1u);
+    if (logger)
+        logger->Info("[AML FSR] Preset-resume recovery armed: nativeWarmup=%u mode=%d generation=%u",
+            kSceneResumeNativePresentWarmupFrames, GetFSRMode(), GetFSRModeGeneration());
+    char path[1200] = {};
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
+        FILE* file = fopen(path, "a");
+        if (file) {
+            fprintf(file, "\\n[FSR Preset-Resume Recovery Armed]\\n");
+            fprintf(file, "Context=%p surface=%p mode=%d generation=%u\\n",
+                (void*)context, (void*)surface, GetFSRMode(), GetFSRModeGeneration());
+            fprintf(file, "Action: reset render-thread scene state; keep native rendering for %u successful presents; refresh private FBO and FSR pipeline\\n",
+                kSceneResumeNativePresentWarmupFrames);
+            fflush(file);
+            fclose(file);
+        }
+    }
 }
 
 void SceneResolutionRedirectOnEglContextDetaching(EGLContext context)
@@ -4175,6 +4238,27 @@ static void HookOf_MainMenuScreenOnResume(void)
     MainMenuScreenOnResumeOriginal();
     __sync_fetch_and_add(&g_mainMenuOnResumeCalls, 1u);
 
+    // Only a non-native preset change made since the previous resume requests this extra recovery.
+    // The callback has no current EGL context, so it only queues work for the render thread.
+    const bool presetChanged = __atomic_exchange_n(
+        &g_fsrPresetChangedSinceResume, 0, __ATOMIC_ACQ_REL) != 0;
+    const bool presetRecoveryQueued = presetChanged && IsFSREnabled();
+    if (presetRecoveryQueued) {
+        __atomic_store_n(&g_fsrPresetResumeRecoveryPending, 1, __ATOMIC_RELEASE);
+        char requestPath[1200] = {};
+        if (GetRendererFilePath("AmlFsr-Diagnostic.log", requestPath, sizeof(requestPath))) {
+            FILE* requestFile = fopen(requestPath, "a");
+            if (requestFile) {
+                fprintf(requestFile, "\\n[FSR Preset-Resume Recovery Requested]\\n");
+                fprintf(requestFile, "mode=%d generation=%u EGL context=%p surface=%p\\n",
+                    GetFSRMode(), GetFSRModeGeneration(),
+                    (void*)eglGetCurrentContext(), (void*)eglGetCurrentSurface(EGL_DRAW));
+                fflush(requestFile);
+                fclose(requestFile);
+            }
+        }
+    }
+
     if (!g_gameSkipFrameGlobal)
         return;
 
@@ -5104,6 +5188,10 @@ bool AppendRenderTraceDiagnostic()
         __atomic_load_n(&g_sceneResumeRecoverySuccesses, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneResumeRecoveryFailures, __ATOMIC_RELAXED),
         (void*)g_sceneResumeRecoveryContext);
+    fprintf(f,"Preset-change resume recovery: armed=%u marked=%s pending=%s\n",
+        __atomic_load_n(&g_fsrPresetResumeRecoveryCount, __ATOMIC_RELAXED),
+        __atomic_load_n(&g_fsrPresetChangedSinceResume, __ATOMIC_RELAXED) ? "YES" : "NO",
+        __atomic_load_n(&g_fsrPresetResumeRecoveryPending, __ATOMIC_RELAXED) ? "YES" : "NO");
     fprintf(f,"Private scene target live validation: failures=%u successful rebuilds=%u\n",
         __atomic_load_n(&g_sceneTargetRevalidationFailures, __ATOMIC_RELAXED),
         __atomic_load_n(&g_sceneTargetRebuilds, __ATOMIC_RELAXED));
