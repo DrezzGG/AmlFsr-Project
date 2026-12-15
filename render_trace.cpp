@@ -4137,11 +4137,11 @@ static void HookOf_MobileMenuExit(void* self)
         if (GetRendererFilePath("AmlFsr-Diagnostic.log", path, sizeof(path))) {
             FILE* file = fopen(path, "a");
             if (file) {
-                fprintf(file, "\\n[MobileMenu Exit Swap Recovery]\\n");
-                fprintf(file, "skipFrame before=%d after=%d bypassed=%s FSR=%s\\n",
+                fprintf(file, "\n[MobileMenu Exit Swap Recovery]\n");
+                fprintf(file, "skipFrame before=%d after=%d bypassed=%s FSR=%s\n",
                     before, after, bypassed ? "YES" : "NO",
                     IsFSREnabled() ? "ON" : "OFF");
-                fprintf(file, "EGL context=%p surface=%p tid=%u\\n",
+                fprintf(file, "EGL context=%p surface=%p tid=%u\n",
                     (void*)eglGetCurrentContext(),
                     (void*)eglGetCurrentSurface(EGL_DRAW),
                     (unsigned int)syscall(__NR_gettid));
