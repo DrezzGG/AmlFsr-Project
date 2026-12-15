@@ -1707,6 +1707,30 @@ void SceneResolutionRedirectApplyPendingPresetChangeRecovery()
     if (!__atomic_compare_exchange_n(&g_fsrPresetChangeRecoveryPending, &expected, 0,
             false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
+    // Preset changes can leave GTA's internal two-present skipFrame gate set
+    // even though EGL continues presenting HUD/menu frames. Clear that exact
+    // pause-menu hold at the first render-thread recovery boundary so gameplay
+    // does not require a manual Back -> Resume cycle.
+    if (IsFSREnabled() && g_gameSkipFrameGlobal) {
+        const int skipBefore = __atomic_load_n(g_gameSkipFrameGlobal, __ATOMIC_ACQUIRE);
+        if (skipBefore == 2) {
+            __atomic_store_n(g_gameSkipFrameGlobal, 0, __ATOMIC_RELEASE);
+            if (logger)
+                logger->Info("[AML FSR] Preset recovery cleared GTA skipFrame hold: 2 -> 0");
+            char skipPath[1200] = {};
+            if (GetRendererFilePath("AmlFsr-Diagnostic.log", skipPath, sizeof(skipPath))) {
+                FILE* skipFile = fopen(skipPath, "a");
+                if (skipFile) {
+                    fprintf(skipFile, "\\n[FSR Preset skipFrame Recovery]\\n");
+                    fprintf(skipFile, "skipFrame before=2 after=%d context=%p surface=%p\\n",
+                        __atomic_load_n(g_gameSkipFrameGlobal, __ATOMIC_ACQUIRE),
+                        (void*)context, (void*)surface);
+                    fflush(skipFile);
+                    fclose(skipFile);
+                }
+            }
+        }
+    }
     if (g_sceneResumeNativePresentPending && g_sceneResumeRecoveryContext == context) {
         // Existing surface/present-gap recovery already performs the same target refresh.
         if (logger) logger->Info("[AML FSR] Preset-change recovery coalesced with existing EGL recovery");
