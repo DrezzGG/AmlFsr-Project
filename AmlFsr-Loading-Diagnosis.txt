@@ -1,0 +1,89 @@
+AML FSR — LOADING / PAUSE-RESUME SOURCE DIAGNOSIS
+Build family: Build 706 follow-up
+Date: 2026-12-13
+
+SOURCE FINDING
+render_trace.cpp / BeginSceneResolutionRedirectForRenderTarget() called FSR_Initialize() synchronously as soon as an eligible RenderWare target was selected. FSR_Initialize() compiles and links EASU and RCAS compute shaders on the current EGL context. This work could overlap the GTA New Game / Load Game phase and hold the loading/render thread.
+
+CHANGES IN THIS BUILD
+1. Add the FastLoading32-style native event profiler for New Game stage 1/2/3, Load Game before/after, and streaming update durations.
+2. Keep native rendering while the game is loading.
+3. Permit FSR shader initialization only after the stage-3 or Load Game after-event marks loading complete.
+4. Record stage and streaming timings in the on-device AmlFsr-Diagnostic.log.
+5. Preserve the #701-style EGL pre-detach native framebuffer restore, context/surface transition cleanup, and bounded GL error drains from the Build 706 follow-up branch.
+
+EXPECTED
+The loading phase no longer waits for EASU/RCAS compilation. The first post-load frame may still incur a one-time shader compilation hitch. This targets the loading screen hang, not zero hitch.
+
+VALIDATION
+CI proves compilation and artifact creation only. Real-device loading duration and pause/resume behavior are not claimed as verified. If the GTA build does not dispatch stage-3 or Load Game after-event, FSR remains disabled rather than compiling during loading.
+
+RUNTIME LOG
+After New Game or Load Game completes, AmlFsr-Diagnostic.log will contain "Native GTA Loading Profiler - FastLoading32 event pattern" with stage 1/2/3 durations and streaming totals. This is a source diagnosis, not a fabricated device log.
+
+
+POST-LOAD RENDER CAPTURE SAFETY UPDATE
+Build candidate: ab199f9d19c693f5c12e22d1035431ecce14672c
+1. Render trace collection now waits until the New Game / Load Game after-event marks loading complete, then records the next 240 successful presents. This prevents the one-shot trace from being consumed entirely by the loading phase.
+2. The standalone live-backbuffer blit + FSR probe is no longer executed during normal gameplay. It altered the presentation backbuffer and was not a safe substitute for validating the actual RenderWare scene redirect.
+3. The scene redirect, gameplay complexity gate, EGL lifecycle path, and FSR shader pipeline are otherwise unchanged in this diagnostic candidate.
+
+VALIDATION LIMIT
+This candidate is a safer post-load diagnostic build, not a confirmed fix for the black 3D scene or frozen-frame symptom. CI success will prove compilation and artifact creation only. Device testing is still required to confirm scene motion and pause/resume recovery.
+
+POST-RESUME NATIVE PRESENT RECOVERY CANDIDATE
+Build candidate: EGL surface rebind recovery follow-up
+
+SOURCE CHANGE
+1. After a successful eglMakeCurrent binding change (context, draw surface, or read surface), retain the existing pre-detach framebuffer restore and lifecycle reset.
+2. Arm a render-thread recovery guard. While armed, BeginSceneResolutionRedirectForRenderTarget rejects FSR redirection, allowing the next game frame to render to the native framebuffer.
+3. Release the guard only after eglSwapBuffers returns EGL_TRUE. The existing present-boundary re-arm can then resume FSR on a subsequent frame.
+4. Treat a context/read-binding change as a recovery boundary even when the draw-surface handle is reused.
+5. Record surface transition count, redirect attempts bypassed, successful native-present releases, and whether recovery remains pending in AmlFsr-Diagnostic.log.
+
+SCOPE
+This change does not alter the GTA loading-complete event gate, shader compilation timing, FSR presets, or the scene upscaling pipeline. It is intended to prevent the first post-resume frame from being intercepted using stale private-target state.
+
+VALIDATION LIMIT
+This is a recovery candidate, not a confirmed device fix. CI success proves compilation and artifact creation only. Device validation must confirm that the 3D scene renders after launch and continues moving after pause/resume. Check the diagnostic line "EGL resume native-present guard"; a successful cycle should show at least one surface transition and a matching successful native-present release, with pending=NO after recovery.
+
+STABLE #681 GAMEPLAY RE-ARM GATE RESTORED
+Follow-up candidate: d940bb1b5c989aa6f1f4ec48caef4a7471b95441
+
+The #681 guard was restored in TryRearmSceneResolutionRedirectForNextFrame(): FSR re-arm is allowed only when the previously presented frame has at least 12 triangle-family draws and at least 1,200 vertices. Low-geometry/loading/menu/UI frames remain native instead of blindly inheriting the last FSR redirect. This preserves the guarded FBO-0 context/surface/viewport checks, EGL resume native-present guard, and post-load shader initialization gate.
+
+This is intended to remove the later regression that dropped the stable #681 re-arm complexity test. CI cannot prove visual recovery; no additional device log is required for this candidate.
+
+
+PRESENT-GAP RESUME RECOVERY FOLLOW-UP
+Candidate: automatic recovery when EGL handles are reused
+
+SOURCE CHANGE
+1. Detect a gap of at least 1,000 ms between successful eglSwapBuffers calls. This covers Android resume paths where EGLContext and EGLSurface handles are reused and eglMakeCurrent therefore reports no binding transition.
+2. Reset the in-flight RenderWare scene redirect on the first present after that gap, while the owning context is current.
+3. Require three successful native presents before FSR redirection can rearm, both after explicit EGL surface/context rebinding and after a detected presentation gap.
+4. Keep the existing #681 gameplay re-arm gate, post-load initialization gate, and FSR processing path unchanged.
+
+SCOPE AND LIMIT
+This is a targeted recovery candidate for stale scene-frame state after Android pause/background/resume. The three native presents provide a short settling window for the replacement or resumed backbuffer. A long normal rendering stall can also trigger the same conservative native warmup; it does not disable FSR. CI still proves compilation only, not the result on the Vivo device. No additional device log is required.
+
+
+DETERMINISTIC RESUME FALLBACK — NATIVE-ONLY QUARANTINE
+Candidate: session-safe fallback for persistent post-resume freeze
+
+WHY THIS REPLACES THE PREVIOUS WARMUP-ONLY APPROACH
+The prior candidate waited three successful native presents and then re-enabled the same FSR scene redirect. The device still reproduced the frozen 3D frame. That means a short timing delay is not sufficient evidence that the private RenderWare target is safe to reuse.
+
+SOURCE CHANGE
+1. After a real EGL draw-surface replacement, a long successful-present gap (at least 1,000 ms), or EGL context loss, mark the FSR scene redirect as quarantined.
+2. Once quarantined, BeginSceneResolutionRedirectForRenderTarget refuses all FSR scene interception and TryRearmSceneResolutionRedirectForNextFrame refuses to re-arm it.
+3. GTA continues rendering natively for the remainder of the current game/plugin session. Restarting the game creates a fresh plugin state and permits FSR again.
+4. The quarantine is not set on the initial EGL bind at game startup, where there is no previous draw surface.
+5. Preserve the post-load shader gate and #681 gameplay complexity gate.
+
+EXPECTED DIAGNOSTIC INTERPRETATION
+- If the world resumes moving under native rendering, the freeze is isolated to FSR scene redirection or its private target lifecycle.
+- If the world still freezes with redirect quarantined, stop changing the FSR target path: investigate the game's native EGL/RenderWare resume behavior instead.
+
+TRADE-OFF
+FSR is intentionally bypassed after a detected resume boundary until the game is restarted. This is a safe fallback and a diagnostic isolation step, not a claim that the FSR resume path itself is fixed. No device log upload is requested.

@@ -1,45 +1,124 @@
+#include <cstdio>
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <isautils.h>
 #include "renderer_config.h"
+#include "loading_diagnostics.h"
+#include "render_trace.h"
 
 void InstallEGLCreateContextHook();
+void BeginDiagnosticSession();
 
 BEGIN_DEPLIST()
     ADD_DEPENDENCY_VER(net.rusjj.gtasa.utils, 1.6)
 END_DEPLIST()
 
 MYMOD(
-    net.drezz.opengles32,
-    GLES3.2,
-    0.1.0,
-    DrezzGG
+    net.drezz.amlfsr,
+    FSR Setting,
+    1.0.0,
+    Drezz
 )
 
 static ISAUtils* g_saUtils = NULL;
-static const char* FSR_OPTIONS[] = { "Off", "On" };
+static const char* AUTHOR_OPTIONS[] = { "Drezz" };
+static const char* FSR_MODE_OPTIONS[] = {
+    "Off (Native)",
+    "Ultra Quality - 85%",
+    "Quality - 75%",
+    "Balanced - 67%",
+    "Performance - 50%"
+};
+static const int SHARPNESS_VALUES[] = { 0, 10, 20, 30, 40, 50, 75, 100 };
+static const char* SHARPNESS_OPTIONS[] = {
+    "0% (Off)", "10% (Default)", "20% (Light)",
+    "30% (Medium)", "40% (Strong)", "50% (Very Strong)",
+    "75% (Extreme)", "100% (Maximum)"
+};
+static const int SHARPNESS_OPTION_COUNT =
+    sizeof(SHARPNESS_VALUES) / sizeof(SHARPNESS_VALUES[0]);
 
-static void OnFSRChanged(int oldValue, int newValue, void* data)
+static int GetSharpnessOptionIndex()
 {
-    if (newValue < 0 || newValue > 1)
-        return;
-
-    if (SetFSREnabled(newValue != 0))
-        logger->Info("[GLES3.2] FSR preference saved: %s",
-            newValue ? "On (pending render integration)" : "Off");
-    else
-        logger->Error("[GLES3.2] Failed to save FSR preference");
+    const int current = GetFSRSharpnessPercent();
+    int bestIndex = 0;
+    int bestDistance = 1000;
+    for (int i = 0; i < SHARPNESS_OPTION_COUNT; ++i)
+    {
+        int distance = current - SHARPNESS_VALUES[i];
+        if (distance < 0) distance = -distance;
+        if (distance < bestDistance)
+        {
+            bestDistance = distance;
+            bestIndex = i;
+        }
+    }
+    return bestIndex;
 }
 
-static void OnFSRScaleChanged(int oldValue, int newValue, void* data)
+static void SaveChangedSetting(const char* settingName)
 {
-    if (newValue < 50 || newValue > 100)
-        return;
-
-    if (SetFSRScale((float)newValue / 100.0f))
-        logger->Info("[GLES3.2] FSR scale saved: %d%%", newValue);
+    if (SaveRendererConfig())
+        logger->Info("[AML FSR] %s saved automatically", settingName);
     else
-        logger->Error("[GLES3.2] Failed to save FSR scale");
+        logger->Error("[AML FSR] Failed to save %s; change remains active until restart", settingName);
+}
+
+static void OnFSRModeChanged(int oldValue, int newValue, void* data)
+{
+    // Record the settings callback itself in the diagnostic file. The previous
+    // capture had no preset-recovery samples, so this distinguishes a missed
+    // SAUtils callback from a render-thread recovery that never gets armed.
+    char diagnosticPath[1200] = {};
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log",
+            diagnosticPath, sizeof(diagnosticPath)))
+    {
+        FILE* diagnostic = fopen(diagnosticPath, "a");
+        if (diagnostic)
+        {
+            fprintf(diagnostic,
+                "\n[FSR Preset UI Callback] old=%d new=%d modeBefore=%d generationBefore=%u\n",
+                oldValue, newValue, GetFSRMode(), GetFSRModeGeneration());
+            fflush(diagnostic);
+            fclose(diagnostic);
+        }
+    }
+
+    if (!SetFSRMode(newValue))
+    {
+        logger->Error("[AML FSR] Invalid FSR mode: %d", newValue);
+        return;
+    }
+    if (oldValue != newValue)
+        SceneResolutionRedirectMarkPresetChange(newValue > 0);
+
+    if (GetRendererFilePath("AmlFsr-Diagnostic.log",
+            diagnosticPath, sizeof(diagnosticPath)))
+    {
+        FILE* diagnostic = fopen(diagnosticPath, "a");
+        if (diagnostic)
+        {
+            fprintf(diagnostic,
+                "[FSR Preset UI Callback Result] modeAfter=%d generationAfter=%u changed=%s FSR=%s\n",
+                GetFSRMode(), GetFSRModeGeneration(),
+                oldValue != newValue ? "YES" : "NO",
+                IsFSREnabled() ? "ON" : "OFF");
+            fflush(diagnostic);
+            fclose(diagnostic);
+        }
+    }
+    SaveChangedSetting("FSR preset");
+}
+
+static void OnSharpnessChanged(int oldValue, int newValue, void* data)
+{
+    if (newValue < 0 || newValue >= SHARPNESS_OPTION_COUNT ||
+        !SetFSRSharpnessPercent(SHARPNESS_VALUES[newValue]))
+    {
+        logger->Error("[AML FSR] Invalid RCAS sharpness option: %d", newValue);
+        return;
+    }
+    SaveChangedSetting("RCAS sharpness");
 }
 
 static void RegisterSettings()
@@ -47,33 +126,27 @@ static void RegisterSettings()
     g_saUtils = (ISAUtils*)GetInterface("SAUtils");
     if (!g_saUtils)
     {
-        logger->Error("[GLES3.2] SAUtils interface unavailable; Settings tab not registered");
+        logger->Error("[AML FSR] SAUtils interface unavailable; FSR Setting tab not registered");
         return;
     }
 
-    eTypeOfSettings tab = g_saUtils->AddSettingsTab("GLES3.2");
+    eTypeOfSettings tab = g_saUtils->AddSettingsTab("FSR Setting");
+    g_saUtils->AddClickableItem(tab, "Author", 0, 0, 0, AUTHOR_OPTIONS, NULL);
+    g_saUtils->AddClickableItem(tab, "FSR Preset", GetFSRMode(), 0, FSR_PRESET_COUNT,
+        FSR_MODE_OPTIONS, OnFSRModeChanged);
+    g_saUtils->AddClickableItem(tab, "RCAS Sharpness", GetSharpnessOptionIndex(),
+        0, SHARPNESS_OPTION_COUNT - 1, SHARPNESS_OPTIONS, OnSharpnessChanged);
 
-    g_saUtils->AddClickableItem(
-        tab, "FSR",
-        IsFSRConfigured() ? 1 : 0, 0, 1,
-        FSR_OPTIONS, OnFSRChanged
-    );
-
-    g_saUtils->AddSliderItem(
-        tab, "FSR Scale",
-        (int)(GetFSRScale() * 100.0f), 50, 100,
-        OnFSRScaleChanged, NULL
-    );
-
-    logger->Info("[GLES3.2] SAUtils Settings tab registered");
+    logger->Info("[AML FSR] Simplified FSR Setting tab registered; changes auto-save");
 }
 
 ON_MOD_LOAD()
 {
-    logger->SetTag("GLES3.2");
-    logger->Info("[GLES3.2] Native OpenGL ES 3.2 module loaded; ES 3.2 is the fixed target");
-
+    logger->SetTag("AML FSR");
+    logger->Info("[AML FSR] Plugin loaded; FSR Setting tab is separate from GTA Display settings.");
     InitializeRendererConfig();
+    BeginDiagnosticSession();
+    InstallLoadingDiagnostics();
     WriteRendererDiagnostic("MOD_LOAD", NULL, NULL, NULL, false, false);
     RegisterSettings();
     InstallEGLCreateContextHook();

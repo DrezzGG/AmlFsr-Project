@@ -1,0 +1,96 @@
+AML FSR — Resume / Framebuffer Diagnosis
+========================================
+
+Build purpose
+-------------
+This build removes the permanent native-only quarantine used by the previous
+isolation build. After an EGL surface transition or a long presentation gap,
+the plugin keeps GTA on its native renderer for three successful presents.
+It then verifies and refreshes the private FSR scene target and FSR transient
+pipeline resources before allowing scene redirection again.
+
+What changed
+------------
+1. The cached private scene FBO is no longer trusted only because its numeric
+   names and dimensions are unchanged. The plugin checks that the framebuffer,
+   color texture and depth renderbuffer are live GL objects, that the FBO is
+   complete, and that the color/depth attachments still point to the expected
+   objects with the expected dimensions and formats.
+2. After resume warm-up, the private scene FBO/texture/depth target is discarded
+   while its owning EGL context is current. It is allocated again on the next
+   eligible scene redirect.
+3. FSR keeps valid EASU/RCAS programs and UBO buffers, drains pre-pause GPU work,
+   retires old UBO sync fences, and forces its output FBO/textures to be created
+   again. If core program/buffer validation fails, the current-context pipeline
+   is rebuilt.
+4. A failed refresh does not re-enable the redirect. GTA remains native and
+   recovery retries after another successful present. This is a temporary
+   safety hold, not a permanent session-wide FSR disable.
+
+Runtime log
+-----------
+File name: AmlFsr-Diagnostic.log
+Location (AML active game-files directory):
+Android_unprotected/data/com.rockstargames.gtasa/files/AmlFsr-Diagnostic.log
+
+Important diagnostic sections
+------------------------------
+[FSR EGL Resume Resource Recovery]
+  Reports whether the private scene target was invalidated and whether the
+  FSR transient pipeline refresh succeeded.
+
+[EGL resume resource recovery]
+  Reports recovery attempts, successes, deferred attempts and final context.
+
+[Private scene target live validation]
+  Reports failed cached-target validations and successful fresh allocations.
+
+[FSR Scene Processing Failure]
+  Reports failed EASU/RCAS processing and the linear fallback result.
+
+Test sequence
+-------------
+1. Install the plugin build and launch GTA SA normally.
+2. Confirm the 3D scene is moving and FSR is active before pausing.
+3. Pause the game, leave it paused briefly, then resume.
+4. Confirm the 3D scene continues moving (not just radar/audio) and gameplay
+   continues without restarting the game.
+5. Confirm the diagnostic log contains a successful resource recovery and
+   subsequent FSR scene processing activity.
+
+Interpretation
+--------------
+- "EGL resume recovery complete" means the resource refresh succeeded; it does
+  not by itself prove the game's post-resume scene output is visually correct.
+- "Scene target ready and framebuffer-complete" confirms the private FBO was
+  freshly allocated and passed completeness checks.
+- "FSR: OK"/successful FSR frame counters after resume are required to confirm
+  that the resumed scene is being processed by FSR rather than native fallback.
+- CI build success proves compilation and packaging only. Device behavior still
+  requires an in-game pause/resume test.
+
+
+Attachment-preserving destination recovery (this revision)
+----------------------------------------------------------
+The render pass now snapshots the original RenderWare color attachment
+(type, object name, dimensions and format) while the source FBO is complete.
+If that FBO later becomes incomplete because its attachments were detached,
+the plugin attempts to construct a temporary complete FBO around the same
+still-live color object. A matching live depth attachment is restored when
+available; color-only recovery is allowed because EASU/RCAS only needs a color
+destination. The temporary wrapper is deleted after the scene pass and the
+game's original draw-FBO binding is restored.
+
+New runtime diagnostics
+-----------------------
+- "Attachment recovery succeeded" means a temporary destination was built
+  around the captured color object and passed GL_FRAMEBUFFER_COMPLETE.
+- "Attachment recovery unavailable/failed" identifies missing snapshots,
+  deleted GL objects, dimensions or FBO completeness failures.
+- On an FSR failure, the diagnostic file now includes the bind-time color and
+  depth attachment object names, formats and dimensions.
+
+This is a guarded recovery attempt, not a claim that the device bug is fixed.
+A successful CI build proves compilation/package output only. The short device
+check must confirm that the 3D world updates and that the recovery path does
+not disturb later RenderWare composition or the HUD.
